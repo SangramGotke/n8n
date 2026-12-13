@@ -1,0 +1,5 @@
+.env
+*.credential
+*.credentials
+*access-token*
+*secret*

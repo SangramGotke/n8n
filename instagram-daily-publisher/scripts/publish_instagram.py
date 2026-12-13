@@ -1,0 +1,638 @@
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+from urllib.parse import quote
+
+
+DRIVE_API = "https://www.googleapis.com/drive/v3"
+SHEETS_API = "https://sheets.googleapis.com/v4"
+INSTAGRAM_API = "https://graph.facebook.com"
+CLOUDINARY_API = "https://api.cloudinary.com/v1_1"
+GOOGLE_SCOPES = (
+    "https://www.googleapis.com/auth/drive.readonly",
+    "https://www.googleapis.com/auth/spreadsheets",
+)
+REQUIRED_COLUMNS = (
+    "post_id",
+    "status",
+    "caption",
+    "hashtags",
+    "ig_media_id",
+    "last_error",
+    "cloudinary_public_ids",
+)
+ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
+
+
+def required_env(name):
+    value = os.environ.get(name, "").strip()
+    if not value:
+        raise ValueError(f"Missing required GitHub Actions variable or secret: {name}")
+    return value
+
+
+def validate_post_id(post_id):
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", post_id):
+        raise ValueError(
+            f"Invalid post_id {post_id!r}; use 1-80 letters, digits, dots, "
+            "underscores, or hyphens."
+        )
+    return post_id
+
+
+def build_caption(caption, hashtags):
+    caption = caption.strip()
+    if not caption:
+        raise ValueError("The Google Sheet caption is empty.")
+
+    tags = []
+    for raw_tag in re.split(r"[\s,]+", hashtags.strip()):
+        tag = raw_tag.lstrip("#")
+        if tag:
+            tags.append(f"#{tag}")
+
+    if len(tags) > 30:
+        raise ValueError("Instagram captions may contain at most 30 hashtags.")
+
+    final_caption = "\n\n".join(part for part in (caption, " ".join(tags)) if part)
+    if len(re.findall(r"(?<!\w)#[^\s#]+", final_caption)) > 30:
+        raise ValueError("Instagram captions may contain at most 30 hashtags.")
+    if len(final_caption) > 2200:
+        raise ValueError("Caption exceeds Instagram's 2,200-character limit.")
+    return final_caption
+
+
+def parse_public_ids(value):
+    if not value.strip():
+        return []
+    try:
+        public_ids = json.loads(value)
+    except json.JSONDecodeError as error:
+        raise ValueError("cloudinary_public_ids must contain a JSON array.") from error
+    if not isinstance(public_ids, list) or not all(
+        isinstance(item, str) and item for item in public_ids
+    ):
+        raise ValueError("cloudinary_public_ids must contain a JSON array of strings.")
+    return public_ids
+
+
+def column_letter(column_number):
+    result = ""
+    while column_number:
+        column_number, remainder = divmod(column_number - 1, 26)
+        result = chr(65 + remainder) + result
+    return result
+
+
+def public_id_for(post_id, file_id):
+    return f"ig-posts/{validate_post_id(post_id)}/{file_id}"
+
+
+def ensure_success(response, operation):
+    if response.ok:
+        return
+    try:
+        details = response.json()
+    except ValueError:
+        details = response.text[:1000]
+    raise RuntimeError(f"{operation} failed (HTTP {response.status_code}): {details}")
+
+
+class GoogleApis:
+    def __init__(self, service_account_json, sheet_id, sheet_tab):
+        try:
+            from google.auth.transport.requests import AuthorizedSession
+            from google.oauth2.service_account import Credentials
+        except ImportError as error:
+            raise RuntimeError(
+                "Google API dependencies are missing; install requirements.txt."
+            ) from error
+
+        try:
+            service_account_info = json.loads(service_account_json)
+        except json.JSONDecodeError as error:
+            raise ValueError("GOOGLE_SERVICE_ACCOUNT_JSON is not valid JSON.") from error
+
+        credentials = Credentials.from_service_account_info(
+            service_account_info, scopes=GOOGLE_SCOPES
+        )
+        self.session = AuthorizedSession(credentials)
+        self.sheet_id = sheet_id
+        self.sheet_tab = sheet_tab
+
+    def _json_request(self, method, url, operation, **kwargs):
+        response = self.session.request(method, url, timeout=60, **kwargs)
+        ensure_success(response, operation)
+        return response.json()
+
+    def list_children(self, folder_id):
+        escaped_folder_id = folder_id.replace("\\", "\\\\").replace("'", "\\'")
+        url = f"{DRIVE_API}/files"
+        params = {
+            "q": f"'{escaped_folder_id}' in parents and trashed = false",
+            "fields": "nextPageToken,files(id,name,mimeType,size)",
+            "pageSize": 1000,
+            "supportsAllDrives": "true",
+            "includeItemsFromAllDrives": "true",
+        }
+        files = []
+        while True:
+            page = self._json_request("GET", url, "List Google Drive folder", params=params)
+            files.extend(page.get("files", []))
+            token = page.get("nextPageToken")
+            if not token:
+                return files
+            params["pageToken"] = token
+
+    def read_sheet_rows(self):
+        escaped_tab = self.sheet_tab.replace("'", "''")
+        a1_range = quote(f"'{escaped_tab}'!A:Z", safe="!:$'")
+        url = f"{SHEETS_API}/spreadsheets/{quote(self.sheet_id, safe='')}/values/{a1_range}"
+        page = self._json_request("GET", url, "Read Google Sheet queue")
+        values = page.get("values", [])
+        if not values:
+            raise ValueError("The Google Sheet is empty; add the queue header row.")
+
+        headers = [str(value).strip() for value in values[0]]
+        if len(set(headers)) != len(headers):
+            raise ValueError("The Google Sheet contains duplicate column names.")
+        missing = [column for column in REQUIRED_COLUMNS if column not in headers]
+        if missing:
+            raise ValueError(f"Google Sheet is missing required columns: {', '.join(missing)}")
+
+        rows = []
+        for sheet_row, cells in enumerate(values[1:], start=2):
+            row = {
+                header: str(cells[index]).strip() if index < len(cells) else ""
+                for index, header in enumerate(headers)
+            }
+            row["_sheet_row"] = sheet_row
+            rows.append(row)
+
+        post_ids = [row["post_id"] for row in rows if row["post_id"]]
+        if len(post_ids) != len(set(post_ids)):
+            raise ValueError("post_id values in the Google Sheet must be unique.")
+        return headers, rows
+
+    def update_row(self, headers, sheet_row, updates):
+        ranges = []
+        escaped_tab = self.sheet_tab.replace("'", "''")
+        for name, value in updates.items():
+            column_index = headers.index(name) + 1
+            a1_range = quote(
+                f"'{escaped_tab}'!"
+                f"{column_letter(column_index)}{sheet_row}",
+                safe="!:$'",
+            )
+            ranges.append({"range": a1_range, "values": [[value]]})
+
+        url = (
+            f"{SHEETS_API}/spreadsheets/{quote(self.sheet_id, safe='')}"
+            "/values:batchUpdate"
+        )
+        self._json_request(
+            "POST",
+            url,
+            "Update Google Sheet publishing status",
+            json={"valueInputOption": "RAW", "data": ranges},
+        )
+
+    def download_drive_file(self, file_id):
+        url = f"{DRIVE_API}/files/{quote(file_id, safe='')}"
+        response = self.session.get(
+            url, params={"alt": "media", "supportsAllDrives": "true"}, timeout=120
+        )
+        ensure_success(response, f"Download Drive image {file_id}")
+        if len(response.content) > 25 * 1024 * 1024:
+            raise ValueError(f"Drive image {file_id} exceeds the 25 MiB upload limit.")
+        return response.content
+
+
+class Cloudinary:
+    def __init__(self, cloud_name, api_key, api_secret):
+        self.cloud_name = cloud_name
+        self.api_key = api_key
+        self.api_secret = api_secret
+
+    def _signature(self, params):
+        signed_values = "&".join(
+            f"{key}={params[key]}" for key in sorted(params) if params[key] is not None
+        )
+        return hashlib.sha1(f"{signed_values}{self.api_secret}".encode("utf-8")).hexdigest()
+
+    def upload(self, content, filename, public_id):
+        import requests
+
+        params = {
+            "timestamp": str(int(time.time())),
+            "public_id": public_id,
+            "overwrite": "false",
+            "unique_filename": "false",
+        }
+        data = {
+            **params,
+            "api_key": self.api_key,
+            "signature": self._signature(params),
+        }
+        url = f"{CLOUDINARY_API}/{quote(self.cloud_name, safe='')}/image/upload"
+        response = requests.post(
+            url,
+            data=data,
+            files={"file": (filename, content)},
+            timeout=(15, 120),
+        )
+        ensure_success(response, f"Upload image {filename} to Cloudinary")
+        result = response.json()
+        secure_url = result.get("secure_url", "")
+        if not secure_url.startswith("https://"):
+            raise RuntimeError(f"Cloudinary returned no public HTTPS URL for {filename}.")
+        # Instagram's carousel image URL must serve JPEG, even when Drive holds PNG/WebP.
+        image_url = secure_url.replace("/upload/", "/upload/f_jpg/", 1)
+        return result["public_id"], image_url
+
+    def delete(self, public_id):
+        import requests
+
+        params = {
+            "timestamp": str(int(time.time())),
+            "public_id": public_id,
+            "invalidate": "true",
+            "type": "upload",
+        }
+        data = {
+            **params,
+            "api_key": self.api_key,
+            "signature": self._signature(params),
+        }
+        url = f"{CLOUDINARY_API}/{quote(self.cloud_name, safe='')}/image/destroy"
+        response = requests.post(url, data=data, timeout=60)
+        ensure_success(response, f"Delete Cloudinary image {public_id}")
+        result = response.json().get("result")
+        if result not in {"ok", "not found"}:
+            raise RuntimeError(
+                f"Cloudinary did not confirm deletion of {public_id}: {result!r}"
+            )
+
+
+class Instagram:
+    def __init__(self, user_id, access_token, api_version):
+        import requests
+
+        self.session = requests.Session()
+        self.session.headers.update({"Authorization": f"Bearer {access_token}"})
+        self.user_id = quote(user_id, safe="")
+        self.api_root = f"{INSTAGRAM_API}/{quote(api_version, safe='')}"
+
+    def _request(self, method, path, operation, data=None, params=None):
+        response = self.session.request(
+            method,
+            f"{self.api_root}/{path}",
+            data=data,
+            params=params,
+            timeout=60,
+        )
+        ensure_success(response, operation)
+        result = response.json()
+        if "error" in result:
+            raise RuntimeError(f"{operation} failed: {result['error']}")
+        return result
+
+    def create_carousel_item(self, image_url):
+        result = self._request(
+            "POST",
+            f"{self.user_id}/media",
+            "Create Instagram carousel image",
+            data={"image_url": image_url, "is_carousel_item": "true"},
+        )
+        if not result.get("id"):
+            raise RuntimeError("Instagram did not return a carousel image container ID.")
+        return result["id"]
+
+    def wait_until_ready(self, container_id):
+        deadline = time.monotonic() + 180
+        while time.monotonic() < deadline:
+            result = self._request(
+                "GET",
+                quote(container_id, safe=""),
+                "Check Instagram container status",
+                params={"fields": "status_code,status"},
+            )
+            status = result.get("status_code")
+            if status == "FINISHED":
+                return
+            if status in {"ERROR", "EXPIRED"}:
+                raise RuntimeError(
+                    f"Instagram container {container_id} status is {status}: "
+                    f"{result.get('status', 'no details')}"
+                )
+            if status not in {"IN_PROGRESS", "PUBLISHED"}:
+                raise RuntimeError(
+                    f"Instagram returned unexpected container status {status!r}."
+                )
+            time.sleep(5)
+        raise TimeoutError(f"Instagram container {container_id} was not ready in 180 seconds.")
+
+    def create_carousel(self, children, caption):
+        result = self._request(
+            "POST",
+            f"{self.user_id}/media",
+            "Create Instagram carousel",
+            data={
+                "media_type": "CAROUSEL",
+                "children": ",".join(children),
+                "caption": caption,
+            },
+        )
+        if not result.get("id"):
+            raise RuntimeError("Instagram did not return a carousel container ID.")
+        return result["id"]
+
+    def publish(self, container_id):
+        result = self._request(
+            "POST",
+            f"{self.user_id}/media_publish",
+            "Publish Instagram carousel",
+            data={"creation_id": container_id},
+        )
+        if not result.get("id"):
+            raise RuntimeError("Instagram did not return the published media ID.")
+        return result["id"]
+
+
+def validate_images(files, post_id):
+    images = [
+        item
+        for item in files
+        if item.get("mimeType") in ALLOWED_IMAGE_TYPES
+    ]
+    unsupported = [
+        item.get("name", item.get("id", "unnamed file"))
+        for item in files
+        if item.get("mimeType", "").startswith("image/")
+        and item.get("mimeType") not in ALLOWED_IMAGE_TYPES
+    ]
+    if unsupported:
+        raise ValueError(
+            f"Unsupported image type in Drive post folder {post_id}: "
+            f"{', '.join(unsupported)}. Use JPEG, PNG, or WebP."
+        )
+    if len(images) < 2 or len(images) > 10:
+        raise ValueError(
+            f"Drive folder {post_id} must contain 2-10 images for one carousel; "
+            f"found {len(images)}."
+        )
+    return sorted(images, key=lambda item: item.get("name", "").casefold())
+
+
+def build_folder_map(drive_children):
+    folders = {}
+    for child in drive_children:
+        if child.get("mimeType") != "application/vnd.google-apps.folder":
+            continue
+        if child["name"] in folders:
+            raise ValueError(
+                f"Multiple Drive subfolders are named {child['name']!r}; "
+                "post folder names must be unique."
+            )
+        folders[child["name"]] = child
+    return folders
+
+
+def preflight_drive(google, rows, folders):
+    errors = []
+    checked_folders = set()
+    for row in rows:
+        status = row["status"].upper()
+        post_id = row["post_id"]
+        if status not in {"READY", "DRAFT"} or not post_id:
+            continue
+        try:
+            validate_post_id(post_id)
+        except ValueError as error:
+            errors.append(str(error))
+            continue
+
+        folder = folders.get(post_id)
+        if not folder:
+            message = f"No Drive subfolder named {post_id!r}."
+            if status == "READY":
+                errors.append(message)
+            else:
+                print(f"Draft skipped: {message}")
+            continue
+
+        checked_folders.add(post_id)
+        try:
+            images = validate_images(google.list_children(folder["id"]), post_id)
+        except ValueError as error:
+            errors.append(str(error))
+            continue
+
+        for image in images:
+            try:
+                content = google.download_drive_file(image["id"])
+            except Exception as error:
+                errors.append(
+                    f"Cannot download {image['name']!r} in {post_id!r}: {error}"
+                )
+                continue
+            print(
+                f"Drive OK: {post_id}/{image['name']} "
+                f"({image['mimeType']}, {len(content)} bytes)"
+            )
+
+    unmatched = sorted(set(folders) - checked_folders)
+    if unmatched:
+        print(f"Drive subfolders without a DRAFT/READY Sheet row: {', '.join(unmatched)}")
+    if not checked_folders and not errors:
+        errors.append(
+            "No Drive subfolder matched a DRAFT or READY Sheet row; add a matching "
+            "post_id and folder before using preflight."
+        )
+
+    if errors:
+        raise RuntimeError("Drive preflight failed: " + " | ".join(errors))
+    print("Drive and Sheet preflight passed. No Cloudinary upload or Instagram post was made.")
+
+
+def set_status(google, headers, row, status, **updates):
+    google.update_row(
+        headers,
+        row["_sheet_row"],
+        {"status": status, **updates},
+    )
+    row.update({"status": status, **updates})
+
+
+def cleanup_posted_rows(google, cloudinary, headers, rows):
+    for row in rows:
+        if row["status"].upper() != "POSTED":
+            continue
+        public_ids = parse_public_ids(row["cloudinary_public_ids"])
+        if not public_ids:
+            continue
+        try:
+            for public_id in public_ids:
+                cloudinary.delete(public_id)
+        except Exception as error:
+            message = f"Cloudinary cleanup failed: {error}"[:1000]
+            google.update_row(
+                headers, row["_sheet_row"], {"last_error": message}
+            )
+            raise RuntimeError(
+                f"Could not safely finish Cloudinary cleanup for post "
+                f"{row['post_id']}; assets remain recorded in the Sheet."
+            ) from error
+        google.update_row(
+            headers,
+            row["_sheet_row"],
+            {"cloudinary_public_ids": "", "last_error": ""},
+        )
+        row["cloudinary_public_ids"] = ""
+        row["last_error"] = ""
+        print(f"Finished Cloudinary cleanup for previously published post {row['post_id']}.")
+
+
+def process_post(google, cloudinary, instagram, headers, row, drive_files):
+    post_id = row["post_id"]
+    set_status(
+        google,
+        headers,
+        row,
+        "PROCESSING",
+        ig_media_id="",
+        last_error="",
+        cloudinary_public_ids="",
+    )
+    public_ids = []
+
+    try:
+        validate_post_id(post_id)
+        images = validate_images(drive_files, post_id)
+        caption = build_caption(row["caption"], row["hashtags"])
+        public_ids = [public_id_for(post_id, image["id"]) for image in images]
+        set_status(
+            google,
+            headers,
+            row,
+            "PROCESSING",
+            last_error="",
+            cloudinary_public_ids=json.dumps(public_ids),
+        )
+
+        image_urls = []
+        for image, public_id in zip(images, public_ids):
+            content = google.download_drive_file(image["id"])
+            _, image_url = cloudinary.upload(content, image["name"], public_id)
+            image_urls.append(image_url)
+
+        children = []
+        for image_url in image_urls:
+            child_id = instagram.create_carousel_item(image_url)
+            instagram.wait_until_ready(child_id)
+            children.append(child_id)
+
+        carousel_id = instagram.create_carousel(children, caption)
+        instagram.wait_until_ready(carousel_id)
+        instagram_media_id = instagram.publish(carousel_id)
+    except Exception as error:
+        message = f"{type(error).__name__}: {error}"[:1000]
+        try:
+            set_status(
+                google,
+                headers,
+                row,
+                "NEEDS_REVIEW",
+                last_error=message,
+                cloudinary_public_ids=json.dumps(public_ids),
+            )
+        except Exception as sheet_error:
+            raise RuntimeError(
+                f"Publishing failed ({message}); also failed to record "
+                f"NEEDS_REVIEW in Google Sheets: {sheet_error}"
+            ) from error
+        raise RuntimeError(
+            f"Post {post_id} was not confirmed published. Its Cloudinary assets "
+            "were retained for review; do not retry until Instagram is checked."
+        ) from error
+
+    # Keep the assets recorded until deletion is confirmed. A later run can safely
+    # finish cleanup without publishing this post again.
+    set_status(
+        google,
+        headers,
+        row,
+        "POSTED",
+        ig_media_id=instagram_media_id,
+        last_error="",
+        cloudinary_public_ids=json.dumps(public_ids),
+    )
+    cleanup_posted_rows(google, cloudinary, headers, [row])
+    print(f"Published post {post_id} as Instagram media {instagram_media_id}.")
+
+
+def main():
+    service_account_json = required_env("GOOGLE_SERVICE_ACCOUNT_JSON")
+    drive_parent_id = required_env("GOOGLE_DRIVE_PARENT_FOLDER_ID")
+    sheet_id = required_env("GOOGLE_SHEET_ID")
+    sheet_tab = required_env("GOOGLE_SHEET_TAB")
+    google = GoogleApis(service_account_json, sheet_id, sheet_tab)
+    headers, rows = google.read_sheet_rows()
+    drive_children = google.list_children(drive_parent_id)
+    folders = build_folder_map(drive_children)
+
+    if os.environ.get("PREFLIGHT_ONLY", "").strip().lower() == "true":
+        preflight_drive(google, rows, folders)
+        return
+
+    cloud_name = required_env("CLOUDINARY_CLOUD_NAME")
+    cloud_api_key = required_env("CLOUDINARY_API_KEY")
+    cloud_api_secret = required_env("CLOUDINARY_API_SECRET")
+    instagram_user_id = required_env("INSTAGRAM_USER_ID")
+    instagram_access_token = required_env("INSTAGRAM_ACCESS_TOKEN")
+    graph_api_version = required_env("META_GRAPH_API_VERSION")
+
+    cloudinary = Cloudinary(cloud_name, cloud_api_key, cloud_api_secret)
+    instagram = Instagram(instagram_user_id, instagram_access_token, graph_api_version)
+    cleanup_posted_rows(google, cloudinary, headers, rows)
+
+    ready_rows = [
+        row for row in rows if row["status"].upper() == "READY"
+    ]
+    for row in ready_rows:
+        try:
+            validate_post_id(row["post_id"])
+        except ValueError as error:
+            set_status(
+                google,
+                headers,
+                row,
+                "NEEDS_REVIEW",
+                last_error=str(error)[:1000],
+                cloudinary_public_ids="",
+            )
+            continue
+        folder = folders.get(row["post_id"])
+        if not folder:
+            print(
+                f"Skipping READY post {row['post_id']}: no matching subfolder "
+                "under the configured Drive parent folder."
+            )
+            continue
+
+        drive_files = google.list_children(folder["id"])
+        process_post(google, cloudinary, instagram, headers, row, drive_files)
+        return
+
+    print("No READY Sheet row with a matching Drive subfolder; nothing to publish.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        raise
