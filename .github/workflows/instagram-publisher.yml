@@ -4,13 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Dev stages Cloudinary assets only; prod also publishes to Instagram"
+        description: "Prod publishes every READY post; dev only stages assets"
         required: true
         type: choice
         options:
           - dev
           - prod
-        default: dev
+        default: prod
   schedule:
     - cron: "*/5 * * * *"
 
@@ -52,5 +52,5 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r instagram-daily-publisher/requirements.txt
 
-      - name: Stage assets or publish one carousel
+      - name: Process READY Instagram posts
         run: python instagram-daily-publisher/scripts/publish_instagram.py

@@ -270,6 +270,13 @@ class PublisherHelpersTests(unittest.TestCase):
 
         self.assertEqual(row["status"], "POSTED")
         self.assertEqual(row["ig_media_id"], "published-media")
+        self.assertTrue(
+            any(
+                update.get("status") == "POSTED"
+                and update.get("ig_media_id") == "published-media"
+                for update in google.updates
+            )
+        )
         self.assertEqual(len(cloudinary.deleted), 2)
         self.assertEqual(row["cloudinary_public_ids"], "")
 
@@ -460,6 +467,104 @@ class PublisherHelpersTests(unittest.TestCase):
         cloudinary_class.assert_not_called()
         instagram_class.assert_not_called()
 
+    def test_dev_stages_every_ready_post_with_a_matching_folder(self):
+        environment = {
+            "GOOGLE_SERVICE_ACCOUNT_JSON": "{}",
+            "GOOGLE_DRIVE_PARENT_FOLDER_ID": "drive-parent",
+            "GOOGLE_SHEET_ID": "sheet-id",
+            "GOOGLE_SHEET_TAB": "Posts",
+            "CLOUDINARY_CLOUD_NAME": "cloud",
+            "CLOUDINARY_API_KEY": "key",
+            "CLOUDINARY_API_SECRET": "secret",
+        }
+        rows = [
+            {"post_id": "1", "status": "READY", "_sheet_row": 2},
+            {"post_id": "2", "status": "posted", "_sheet_row": 3},
+            {"post_id": "3", "status": "ready", "_sheet_row": 4},
+        ]
+        folders = [
+            {
+                "id": "folder-1",
+                "name": "1 - First",
+                "mimeType": "application/vnd.google-apps.folder",
+            },
+            {
+                "id": "folder-3",
+                "name": "3 - Third",
+                "mimeType": "application/vnd.google-apps.folder",
+            },
+        ]
+        images = [{"id": "image", "name": "image.jpg", "mimeType": "image/jpeg"}]
+
+        with (
+            patch.dict(os.environ, environment, clear=True),
+            patch("scripts.publish_instagram.GoogleApis") as google_class,
+            patch("scripts.publish_instagram.Cloudinary"),
+            patch("scripts.publish_instagram.stage_post") as stage_post_mock,
+        ):
+            google = google_class.return_value
+            google.read_sheet_rows.return_value = (
+                ["post_id", "status"],
+                rows,
+            )
+            google.list_children.side_effect = [folders, images, images]
+
+            main("dev")
+
+        self.assertEqual(
+            [call.args[3]["post_id"] for call in stage_post_mock.call_args_list],
+            ["1", "3"],
+        )
+
+    def test_dev_continues_after_a_post_staging_failure(self):
+        environment = {
+            "GOOGLE_SERVICE_ACCOUNT_JSON": "{}",
+            "GOOGLE_DRIVE_PARENT_FOLDER_ID": "drive-parent",
+            "GOOGLE_SHEET_ID": "sheet-id",
+            "GOOGLE_SHEET_TAB": "Posts",
+            "CLOUDINARY_CLOUD_NAME": "cloud",
+            "CLOUDINARY_API_KEY": "key",
+            "CLOUDINARY_API_SECRET": "secret",
+        }
+        rows = [
+            {"post_id": "1", "status": "READY", "_sheet_row": 2},
+            {"post_id": "2", "status": "READY", "_sheet_row": 3},
+        ]
+        folders = [
+            {
+                "id": "folder-1",
+                "name": "1 - First",
+                "mimeType": "application/vnd.google-apps.folder",
+            },
+            {
+                "id": "folder-2",
+                "name": "2 - Second",
+                "mimeType": "application/vnd.google-apps.folder",
+            },
+        ]
+        images = [{"id": "image", "name": "image.jpg", "mimeType": "image/jpeg"}]
+
+        with (
+            patch.dict(os.environ, environment, clear=True),
+            patch("scripts.publish_instagram.GoogleApis") as google_class,
+            patch("scripts.publish_instagram.Cloudinary"),
+            patch(
+                "scripts.publish_instagram.stage_post",
+                side_effect=[RuntimeError("simulated staging failure"), None],
+            ) as stage_post_mock,
+        ):
+            google = google_class.return_value
+            google.read_sheet_rows.return_value = (
+                ["post_id", "status"],
+                rows,
+            )
+            google.list_children.side_effect = [folders, images, images]
+
+            with self.assertRaisesRegex(RuntimeError, "Failed to stage 1 READY post"):
+                main("dev")
+
+        self.assertEqual(stage_post_mock.call_count, 2)
+
     def test_prod_uses_default_graph_api_version_when_not_configured(self):
         environment = {
             "GOOGLE_SERVICE_ACCOUNT_JSON": "{}",
@@ -485,6 +590,11 @@ class PublisherHelpersTests(unittest.TestCase):
             "name": "123 - Topic",
             "mimeType": "application/vnd.google-apps.folder",
         }
+        next_drive_folder = {
+            "id": "next-post-folder",
+            "name": "124 - Next topic",
+            "mimeType": "application/vnd.google-apps.folder",
+        }
         images = [
             {"id": "one", "name": "01.jpg", "mimeType": "image/jpeg"},
             {"id": "two", "name": "02.jpg", "mimeType": "image/jpeg"},
@@ -499,20 +609,60 @@ class PublisherHelpersTests(unittest.TestCase):
             google = google_class.return_value
             google.read_sheet_rows.return_value = (
                 ["post_id", "status", "caption", "hashtags", "cloudinary_public_ids"],
-                [row],
+                [
+                    row,
+                    {
+                        **row,
+                        "post_id": "124",
+                        "_sheet_row": 3,
+                    },
+                ],
             )
-            google.list_children.side_effect = [[drive_folder], images]
+            google.list_children.side_effect = [
+                [drive_folder, next_drive_folder],
+                images,
+                images,
+            ]
 
             main("prod")
 
         instagram_class.assert_called_once_with("ig-user", "token", "v27.0")
-        process_post_mock.assert_called_once_with(
-            google,
-            unittest.mock.ANY,
-            instagram_class.return_value,
-            ["post_id", "status", "caption", "hashtags", "cloudinary_public_ids"],
-            row,
-            images,
+        self.assertEqual(
+            process_post_mock.call_args_list,
+            [
+                unittest.mock.call(
+                    google,
+                    unittest.mock.ANY,
+                    instagram_class.return_value,
+                    [
+                        "post_id",
+                        "status",
+                        "caption",
+                        "hashtags",
+                        "cloudinary_public_ids",
+                    ],
+                    row,
+                    images,
+                ),
+                unittest.mock.call(
+                    google,
+                    unittest.mock.ANY,
+                    instagram_class.return_value,
+                    [
+                        "post_id",
+                        "status",
+                        "caption",
+                        "hashtags",
+                        "cloudinary_public_ids",
+                    ],
+                    {
+                        **row,
+                        "post_id": "124",
+                        "_sheet_row": 3,
+                    },
+                    images,
+                ),
+            ],
         )
 
     def test_meta_graph_api_version_uses_configured_override(self):

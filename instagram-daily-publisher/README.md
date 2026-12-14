@@ -4,16 +4,18 @@ GitHub Actions polls every 5 minutes in `prod` mode. It proceeds only when a
 `READY` Sheet row has a matching Drive post folder; otherwise it exits without
 initializing Cloudinary or Instagram. Manual runs offer two modes:
 
-- **dev** downloads the matching READY post's images and uploads them to
-  Cloudinary. It saves each returned Cloudinary `public_id` in the Sheet,
-  leaves the post `READY`, and does not call Instagram or delete assets.
-- **prod** reuses any saved Cloudinary assets, uploads only missing images,
-  publishes the carousel to Instagram, marks the post `POSTED`, and then
-  deletes the Cloudinary assets after Instagram confirms publication.
+- **dev** downloads and stages every READY post with a matching Drive folder.
+  It saves each returned Cloudinary `public_id` in the Sheet, leaves the posts
+  `READY`, and does not call Instagram or delete assets.
+- **prod** checks every READY row with a matching Drive folder, reuses saved
+  Cloudinary assets, uploads missing images, and publishes each carousel.
+  After Instagram confirms a post, its row is marked `POSTED` with the media ID;
+  assets are then deleted.
 
-Both modes handle at most one eligible post per run. A post is eligible when
-its Sheet status is `READY`, its `post_id` is numeric, and a matching Drive
-subfolder exists.
+An eligible post has Sheet status `READY`, a numeric `post_id`, and a matching
+Drive subfolder. If publishing fails or is uncertain, that row becomes
+`NEEDS_REVIEW`, and the workflow continues with other eligible rows before
+reporting the failures.
 
 ## Drive and Sheet setup
 
@@ -87,14 +89,14 @@ connected to a Facebook Page, and the Meta app/token must have the required
 Instagram publishing permissions. If overriding the default API version, use a
 currently supported version.
 
-Use **Actions → Publish Instagram carousel → Run workflow** and choose `dev` to
-stage real Cloudinary assets without publishing to Instagram. Choose `prod` to
-publish. The scheduled action polls in `prod` automatically on the 5-minute UTC
-cron schedule (`*/5 * * * *`) and processes only a `READY` row with a matching
-Drive folder. Five minutes is GitHub Actions' shortest supported schedule
-interval. GitHub may still delay or drop scheduled starts, so exact start times
-are not guaranteed. The repository must be on the default branch for the
-schedule to run.
+Use **Actions → Publish Instagram carousel → Run workflow** and choose `prod`
+to publish every eligible `READY` row; this is also the manual default. Choose
+`dev` only to stage assets without publishing. The scheduled action runs in
+`prod` automatically on the 5-minute UTC cron schedule (`*/5 * * * *`) and
+checks all eligible `READY` rows on each run. Five minutes is GitHub Actions'
+shortest supported schedule interval. GitHub may still delay or drop scheduled
+starts, so exact start times are not guaranteed. The repository must be on the
+default branch for the schedule to run.
 
 ## Publishing, failures, and recovery
 

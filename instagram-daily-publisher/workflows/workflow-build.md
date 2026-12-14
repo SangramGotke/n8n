@@ -9,11 +9,15 @@ It has a 5-minute schedule and a manual `workflow_dispatch` trigger with
 - Manual **dev** uploads Drive images to Cloudinary and records each returned
   public ID while leaving the Sheet row `READY`. It never calls Instagram or
   deletes Cloudinary assets.
-- Manual **prod** reuses recorded assets, uploads missing ones, publishes one
-  carousel, then deletes assets only after confirmed publication.
-- Scheduled polls select `prod` mode and proceed only when a READY Sheet row
-  has a matching Drive folder. Both modes process at most one READY post per
-  run.
+- Manual **prod** checks every eligible READY row, reuses recorded assets,
+  uploads missing ones, and publishes each carousel. Once Instagram confirms
+  publication, it marks that row `POSTED` with the media ID and deletes assets.
+- Manual **dev** stages every READY row with a matching Drive folder. A staging
+  failure is recorded for that row, and remaining eligible rows are still
+  attempted; the workflow reports failure if any post could not be staged.
+- Scheduled polls select `prod` mode and attempt every READY Sheet row with a
+  matching Drive folder. Failed rows are reported and do not prevent other
+  eligible rows from being attempted.
 
 Configure the repository variables and secrets listed in the root
 [README](../README.md). A Sheet `post_id` must be numeric and maps to the

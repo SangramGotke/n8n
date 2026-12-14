@@ -657,7 +657,7 @@ def main(mode=None):
     drive_children = google.list_children(drive_parent_id)
     folders = build_folder_map(drive_children)
 
-    candidate = None
+    candidates = []
     for row in rows:
         if row["status"].upper() != "READY":
             continue
@@ -679,18 +679,15 @@ def main(mode=None):
                 "under the configured Drive parent folder."
             )
             continue
-        candidate = (row, folder)
-        break
+        candidates.append((row, folder))
 
-    if candidate is None:
+    if not candidates:
         print(
             "No READY Sheet row with a matching Drive subfolder; "
             f"nothing to {'stage' if mode == 'dev' else 'publish'}."
         )
         return
 
-    row, folder = candidate
-    drive_files = google.list_children(folder["id"])
     cloud_name = required_env("CLOUDINARY_CLOUD_NAME")
     cloud_api_key = required_env("CLOUDINARY_API_KEY")
     cloud_api_secret = required_env("CLOUDINARY_API_SECRET")
@@ -707,10 +704,27 @@ def main(mode=None):
     else:
         instagram = None
 
-    if mode == "dev":
-        stage_post(google, cloudinary, headers, row, drive_files)
-    else:
-        process_post(google, cloudinary, instagram, headers, row, drive_files)
+    failures = []
+    for row, folder in candidates:
+        try:
+            drive_files = google.list_children(folder["id"])
+            if mode == "dev":
+                stage_post(google, cloudinary, headers, row, drive_files)
+            else:
+                process_post(google, cloudinary, instagram, headers, row, drive_files)
+        except Exception as error:
+            failures.append((row["post_id"], error))
+            action = "stage" if mode == "dev" else "publish"
+            print(
+                f"Failed to {action} post {row['post_id']}: {error}",
+                file=sys.stderr,
+            )
+
+    if failures:
+        failed_ids = ", ".join(post_id for post_id, _ in failures)
+        raise RuntimeError(
+            f"Failed to {action} {len(failures)} READY post(s): {failed_ids}."
+        )
 
 
 if __name__ == "__main__":
