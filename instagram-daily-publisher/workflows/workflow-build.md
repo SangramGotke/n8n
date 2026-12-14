@@ -11,8 +11,9 @@ It has a 3-minute schedule and a manual `workflow_dispatch` trigger with
   deletes Cloudinary assets.
 - Manual **prod** reuses recorded assets, uploads missing ones, publishes one
   carousel, then deletes assets only after confirmed publication.
-- Scheduled runs select `prod` mode. Both modes process at most one READY post
-  per run.
+- Scheduled polls select `prod` mode and proceed only when a READY Sheet row
+  has a matching Drive folder. Both modes process at most one READY post per
+  run.
 
 Configure the repository variables and secrets listed in the root
 [README](../README.md). A Sheet `post_id` must be numeric and maps to the

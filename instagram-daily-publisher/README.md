@@ -1,7 +1,8 @@
 # GitHub Actions Instagram carousel publisher
 
-GitHub Actions is the automation orchestrator. A scheduled run starts every
-3 minutes and always runs in `prod` mode. Manual runs offer two modes:
+GitHub Actions polls every 3 minutes in `prod` mode. It proceeds only when a
+`READY` Sheet row has a matching Drive post folder; otherwise it exits without
+initializing Cloudinary or Instagram. Manual runs offer two modes:
 
 - **dev** downloads the matching READY post's images and uploads them to
   Cloudinary. It saves each returned Cloudinary `public_id` in the Sheet,
@@ -70,7 +71,9 @@ In the repository's **Settings → Secrets and variables → Actions**, add:
 - `GOOGLE_SHEET_TAB` — for example, `Posts`.
 - `CLOUDINARY_CLOUD_NAME`
 - `INSTAGRAM_USER_ID` — Instagram professional account ID.
-- `META_GRAPH_API_VERSION` — a currently supported version.
+- `META_GRAPH_API_VERSION` — optional override; defaults to `v27.0` (Meta's
+  latest version as of 2026-12-14; see the
+  [version schedule](https://developers.facebook.com/documentation/development/graph-api/changelog)).
 
 Cloudinary uploads use HTTP Basic Authentication with the API key and API
 secret, which Cloudinary recommends for backend uploads. Ensure the Cloudinary
@@ -81,13 +84,15 @@ credentials.
 
 The Instagram account must be a professional (Business or Creator) account
 connected to a Facebook Page, and the Meta app/token must have the required
-Instagram publishing permissions. Set a currently supported Graph API version.
+Instagram publishing permissions. If overriding the default API version, use a
+currently supported version.
 
 Use **Actions → Publish Instagram carousel → Run workflow** and choose `dev` to
 stage real Cloudinary assets without publishing to Instagram. Choose `prod` to
-publish. The scheduled action runs `prod` automatically on the 3-minute UTC
-cron schedule (`*/3 * * * *`); GitHub may delay scheduled starts. The
-repository must be on the default branch for the schedule to run.
+publish. The scheduled action polls in `prod` automatically on the 3-minute UTC
+cron schedule (`*/3 * * * *`) and processes only a `READY` row with a matching
+Drive folder; GitHub may delay scheduled starts. The repository must be on the
+default branch for the schedule to run.
 
 ## Publishing, failures, and recovery
 

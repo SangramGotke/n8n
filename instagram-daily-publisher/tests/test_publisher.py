@@ -10,6 +10,7 @@ from scripts.publish_instagram import (
     build_folder_map,
     column_letter,
     main,
+    meta_graph_api_version,
     parse_public_ids,
     process_post,
     public_id_for,
@@ -418,7 +419,31 @@ class PublisherHelpersTests(unittest.TestCase):
                 images,
             )
 
-    def test_dev_mode_does_not_require_or_construct_instagram_client(self):
+    def test_poll_without_matching_folder_does_not_require_publish_credentials(self):
+        environment = {
+            "GOOGLE_SERVICE_ACCOUNT_JSON": "{}",
+            "GOOGLE_DRIVE_PARENT_FOLDER_ID": "drive-parent",
+            "GOOGLE_SHEET_ID": "sheet-id",
+            "GOOGLE_SHEET_TAB": "Posts",
+        }
+        with (
+            patch.dict(os.environ, environment, clear=True),
+            patch("scripts.publish_instagram.GoogleApis") as google_class,
+            patch("scripts.publish_instagram.Cloudinary") as cloudinary_class,
+            patch("scripts.publish_instagram.Instagram") as instagram_class,
+        ):
+            google_class.return_value.read_sheet_rows.return_value = (
+                ["post_id", "status"],
+                [{"post_id": "123", "status": "READY", "_sheet_row": 2}],
+            )
+            google_class.return_value.list_children.return_value = []
+
+            main("prod")
+
+        cloudinary_class.assert_not_called()
+        instagram_class.assert_not_called()
+
+    def test_prod_uses_default_graph_api_version_when_not_configured(self):
         environment = {
             "GOOGLE_SERVICE_ACCOUNT_JSON": "{}",
             "GOOGLE_DRIVE_PARENT_FOLDER_ID": "drive-parent",
@@ -427,19 +452,57 @@ class PublisherHelpersTests(unittest.TestCase):
             "CLOUDINARY_CLOUD_NAME": "cloud",
             "CLOUDINARY_API_KEY": "key",
             "CLOUDINARY_API_SECRET": "secret",
+            "INSTAGRAM_USER_ID": "ig-user",
+            "INSTAGRAM_ACCESS_TOKEN": "token",
         }
+        row = {
+            "post_id": "123",
+            "status": "READY",
+            "caption": "Caption",
+            "hashtags": "",
+            "cloudinary_public_ids": "",
+            "_sheet_row": 2,
+        }
+        drive_folder = {
+            "id": "post-folder",
+            "name": "123 - Topic",
+            "mimeType": "application/vnd.google-apps.folder",
+        }
+        images = [
+            {"id": "one", "name": "01.jpg", "mimeType": "image/jpeg"},
+            {"id": "two", "name": "02.jpg", "mimeType": "image/jpeg"},
+        ]
         with (
             patch.dict(os.environ, environment, clear=True),
             patch("scripts.publish_instagram.GoogleApis") as google_class,
             patch("scripts.publish_instagram.Cloudinary"),
             patch("scripts.publish_instagram.Instagram") as instagram_class,
+            patch("scripts.publish_instagram.process_post") as process_post_mock,
         ):
-            google_class.return_value.read_sheet_rows.return_value = ([], [])
-            google_class.return_value.list_children.return_value = []
+            google = google_class.return_value
+            google.read_sheet_rows.return_value = (
+                ["post_id", "status", "caption", "hashtags", "cloudinary_public_ids"],
+                [row],
+            )
+            google.list_children.side_effect = [[drive_folder], images]
 
-            main("dev")
+            main("prod")
 
-        instagram_class.assert_not_called()
+        instagram_class.assert_called_once_with("ig-user", "token", "v27.0")
+        process_post_mock.assert_called_once_with(
+            google,
+            unittest.mock.ANY,
+            instagram_class.return_value,
+            ["post_id", "status", "caption", "hashtags", "cloudinary_public_ids"],
+            row,
+            images,
+        )
+
+    def test_meta_graph_api_version_uses_configured_override(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(meta_graph_api_version(), "v27.0")
+        with patch.dict(os.environ, {"META_GRAPH_API_VERSION": " v26.0 "}, clear=True):
+            self.assertEqual(meta_graph_api_version(), "v26.0")
 
 
 if __name__ == "__main__":

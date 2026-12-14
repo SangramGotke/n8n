@@ -11,6 +11,7 @@ DRIVE_API = "https://www.googleapis.com/drive/v3"
 SHEETS_API = "https://sheets.googleapis.com/v4"
 INSTAGRAM_API = "https://graph.facebook.com"
 CLOUDINARY_API = "https://api.cloudinary.com/v1_1"
+DEFAULT_META_GRAPH_API_VERSION = "v27.0"
 GOOGLE_SCOPES = (
     "https://www.googleapis.com/auth/drive.readonly",
     "https://www.googleapis.com/auth/spreadsheets",
@@ -32,6 +33,11 @@ def required_env(name):
     if not value:
         raise ValueError(f"Missing required GitHub Actions variable or secret: {name}")
     return value
+
+
+def meta_graph_api_version():
+    version = os.environ.get("META_GRAPH_API_VERSION", "").strip()
+    return version or DEFAULT_META_GRAPH_API_VERSION
 
 
 def validate_post_id(post_id):
@@ -638,26 +644,10 @@ def main(mode=None):
     drive_children = google.list_children(drive_parent_id)
     folders = build_folder_map(drive_children)
 
-    cloud_name = required_env("CLOUDINARY_CLOUD_NAME")
-    cloud_api_key = required_env("CLOUDINARY_API_KEY")
-    cloud_api_secret = required_env("CLOUDINARY_API_SECRET")
-    cloudinary = Cloudinary(cloud_name, cloud_api_key, cloud_api_secret)
-
-    if mode == "prod":
-        instagram_user_id = required_env("INSTAGRAM_USER_ID")
-        instagram_access_token = required_env("INSTAGRAM_ACCESS_TOKEN")
-        graph_api_version = required_env("META_GRAPH_API_VERSION")
-        instagram = Instagram(
-            instagram_user_id, instagram_access_token, graph_api_version
-        )
-        cleanup_posted_rows(google, cloudinary, headers, rows)
-    else:
-        instagram = None
-
-    ready_rows = [
-        row for row in rows if row["status"].upper() == "READY"
-    ]
-    for row in ready_rows:
+    candidate = None
+    for row in rows:
+        if row["status"].upper() != "READY":
+            continue
         try:
             validate_post_id(row["post_id"])
         except ValueError as error:
@@ -676,18 +666,38 @@ def main(mode=None):
                 "under the configured Drive parent folder."
             )
             continue
+        candidate = (row, folder)
+        break
 
-        drive_files = google.list_children(folder["id"])
-        if mode == "dev":
-            stage_post(google, cloudinary, headers, row, drive_files)
-        else:
-            process_post(google, cloudinary, instagram, headers, row, drive_files)
+    if candidate is None:
+        print(
+            "No READY Sheet row with a matching Drive subfolder; "
+            f"nothing to {'stage' if mode == 'dev' else 'publish'}."
+        )
         return
 
-    print(
-        f"No READY Sheet row with a matching Drive subfolder; "
-        f"nothing to {'stage' if mode == 'dev' else 'publish'}."
-    )
+    row, folder = candidate
+    drive_files = google.list_children(folder["id"])
+    cloud_name = required_env("CLOUDINARY_CLOUD_NAME")
+    cloud_api_key = required_env("CLOUDINARY_API_KEY")
+    cloud_api_secret = required_env("CLOUDINARY_API_SECRET")
+    cloudinary = Cloudinary(cloud_name, cloud_api_key, cloud_api_secret)
+
+    if mode == "prod":
+        instagram_user_id = required_env("INSTAGRAM_USER_ID")
+        instagram_access_token = required_env("INSTAGRAM_ACCESS_TOKEN")
+        graph_api_version = meta_graph_api_version()
+        instagram = Instagram(
+            instagram_user_id, instagram_access_token, graph_api_version
+        )
+        cleanup_posted_rows(google, cloudinary, headers, rows)
+    else:
+        instagram = None
+
+    if mode == "dev":
+        stage_post(google, cloudinary, headers, row, drive_files)
+    else:
+        process_post(google, cloudinary, instagram, headers, row, drive_files)
 
 
 if __name__ == "__main__":
