@@ -172,6 +172,8 @@ class JobDiagnostics:
             },
             "inputs": {
                 "mode": mode,
+                "target_post_id": os.environ.get("TARGET_POST_ID", "").strip()
+                or None,
                 "settings": {
                     "PUBLISH_MODE": mode,
                     "PUBLISH_STAGE": stage,
@@ -304,6 +306,21 @@ def validate_post_id(post_id):
     if not re.fullmatch(r"\d{1,80}", post_id):
         raise ValueError(f"Invalid post_id {post_id!r}; use 1-80 digits.")
     return post_id
+
+
+def target_post_id_from_environment():
+    post_id = os.environ.get("TARGET_POST_ID", "").strip()
+    return validate_post_id(post_id) if post_id else None
+
+
+def sheet_row_is_eligible(row, target_post_id=None):
+    status = row["status"].upper()
+    if target_post_id:
+        return (
+            row["post_id"] == target_post_id
+            and status in {"READY", "DISPATCHED"}
+        )
+    return status == "READY"
 
 
 def build_caption(caption, hashtags):
@@ -1344,9 +1361,12 @@ def record_row_error(google, headers, row, error):
 def prepare_pipeline(diagnostics=None):
     manifest = {"version": PIPELINE_MANIFEST_VERSION, "posts": []}
     save_pipeline_manifest(manifest)
+    target_post_id = target_post_id_from_environment()
     google = google_from_environment()
     headers, rows = google.read_sheet_rows()
-    ready_rows = [row for row in rows if row["status"].upper() == "READY"]
+    eligible_rows = [
+        row for row in rows if sheet_row_is_eligible(row, target_post_id)
+    ]
     if diagnostics:
         statuses = {}
         for row in rows:
@@ -1354,15 +1374,33 @@ def prepare_pipeline(diagnostics=None):
             statuses[status] = statuses.get(status, 0) + 1
         diagnostics.record(
             "sheet_queue_read",
+            target_post_id=target_post_id,
             sheet_row_count=len(rows),
             status_counts=statuses,
-            ready_posts=[
+            eligible_posts=[
                 {"post_id": row["post_id"], "sheet_row": row["_sheet_row"]}
-                for row in ready_rows
+                for row in eligible_rows
             ],
         )
-    ready_ids = ", ".join(row["post_id"] for row in ready_rows) or "(none)"
-    print(f"READY post IDs read from Sheet: {ready_ids}")
+    eligible_ids = ", ".join(row["post_id"] for row in eligible_rows) or "(none)"
+    print(f"Eligible post IDs read from Sheet: {eligible_ids}")
+    if target_post_id and not eligible_rows:
+        matching_row = next(
+            (row for row in rows if row["post_id"] == target_post_id), None
+        )
+        current_status = matching_row["status"] if matching_row else "not found"
+        message = (
+            f"Target post {target_post_id} is not eligible for publishing "
+            f"(current status: {current_status})."
+        )
+        print(message)
+        if diagnostics:
+            diagnostics.record(
+                "target_post_not_eligible",
+                target_post_id=target_post_id,
+                current_status=current_status,
+            )
+        raise ValueError(message)
 
     drive_parent_id = required_env("GOOGLE_DRIVE_PARENT_FOLDER_ID")
     folders = build_folder_map(google.list_children(drive_parent_id))
@@ -1370,30 +1408,32 @@ def prepare_pipeline(diagnostics=None):
         diagnostics.record(
             "drive_folder_index_loaded",
             folder_count=len(folders),
-            ready_post_matches=[
+            target_post_id=target_post_id,
+            eligible_post_matches=[
                 {
                     "post_id": row["post_id"],
                     "folder_id": folders[row["post_id"]]["id"],
                     "folder_name": folders[row["post_id"]]["name"],
                 }
-                for row in ready_rows
+                for row in eligible_rows
                 if row["post_id"] in folders
             ],
-            ready_post_ids_without_folder=[
+            eligible_post_ids_without_folder=[
                 row["post_id"]
-                for row in ready_rows
+                for row in eligible_rows
                 if row["post_id"] not in folders
             ],
         )
     failures = []
 
-    for row in ready_rows:
+    for row in eligible_rows:
         post_id = row["post_id"]
         if diagnostics:
             diagnostics.record(
-                "ready_post_processing_started",
+                "eligible_post_processing_started",
                 post_id=post_id,
                 sheet_row=row["_sheet_row"],
+                sheet_status=row["status"],
                 caption_characters=len(row["caption"]),
                 hashtag_input_characters=len(row["hashtags"]),
             )
@@ -1413,7 +1453,7 @@ def prepare_pipeline(diagnostics=None):
             )
             if diagnostics:
                 diagnostics.record(
-                    "ready_post_rejected",
+                    "eligible_post_rejected",
                     post_id=post_id,
                     sheet_status="NEEDS_REVIEW",
                     error=f"{type(error).__name__}: {error}",
@@ -1423,7 +1463,7 @@ def prepare_pipeline(diagnostics=None):
         folder = folders.get(post_id)
         if not folder:
             message = (
-                f"READY post {post_id} has no matching Drive subfolder under "
+                f"Eligible post {post_id} has no matching Drive subfolder under "
                 "the configured Drive parent folder."
             )
             record_row_error(google, headers, row, ValueError(message))
@@ -1433,7 +1473,7 @@ def prepare_pipeline(diagnostics=None):
             )
             if diagnostics:
                 diagnostics.record(
-                    "ready_post_skipped",
+                    "eligible_post_skipped",
                     post_id=post_id,
                     reason="matching_drive_folder_not_found",
                 )
@@ -1525,8 +1565,9 @@ def prepare_pipeline(diagnostics=None):
             )
             if diagnostics:
                 diagnostics.record(
-                    "ready_post_prepared",
+                    "eligible_post_prepared",
                     post_id=post_id,
+                    sheet_status=row["status"],
                     image_count=len(images),
                     source_bytes=source_size,
                     compressed_bytes=compressed_size,
@@ -1547,7 +1588,7 @@ def prepare_pipeline(diagnostics=None):
             failures.append(post_id)
             if diagnostics:
                 diagnostics.record(
-                    "ready_post_preparation_failed",
+                    "eligible_post_preparation_failed",
                     post_id=post_id,
                     error=f"{type(error).__name__}: {error}",
                 )
@@ -1561,7 +1602,13 @@ def prepare_pipeline(diagnostics=None):
     save_pipeline_manifest(manifest)
     if diagnostics:
         diagnostics.set_outputs(
-            ready_posts=len(ready_rows),
+            eligible_posts=len(eligible_rows),
+            ready_posts=sum(
+                row["status"].upper() == "READY" for row in eligible_rows
+            ),
+            dispatched_posts=sum(
+                row["status"].upper() == "DISPATCHED" for row in eligible_rows
+            ),
             prepared_posts=sum(
                 post["status"] == "prepared" for post in manifest["posts"]
             ),
@@ -1579,16 +1626,23 @@ def prepare_pipeline(diagnostics=None):
         )
     if failures:
         raise RuntimeError(
-            "Preparation failed for READY post(s): " + ", ".join(failures)
+            "Preparation failed for eligible post(s): " + ", ".join(failures)
         )
 
 
 def upload_pipeline(diagnostics=None):
     manifest = load_pipeline_manifest()
-    posts = [post for post in manifest["posts"] if post["status"] == "prepared"]
+    target_post_id = target_post_id_from_environment()
+    posts = [
+        post
+        for post in manifest["posts"]
+        if post["status"] == "prepared"
+        and (target_post_id is None or post["post_id"] == target_post_id)
+    ]
     if diagnostics:
         diagnostics.record(
             "prepared_manifest_loaded",
+            target_post_id=target_post_id,
             post_count=len(manifest["posts"]),
             prepared_posts=[
                 {
@@ -1608,7 +1662,7 @@ def upload_pipeline(diagnostics=None):
             ],
         )
     if not posts:
-        print("No prepared READY posts to upload to Cloudinary.")
+        print("No prepared eligible posts to upload to Cloudinary.")
         if diagnostics:
             diagnostics.set_outputs(
                 prepared_posts=0,
@@ -1632,10 +1686,10 @@ def upload_pipeline(diagnostics=None):
     for post in posts:
         post_id = post["post_id"]
         row = rows_by_id.get(post_id)
-        if row is None or row["status"].upper() != "READY":
+        if row is None or not sheet_row_is_eligible(row, target_post_id):
             post["status"] = "skipped"
             post["error"] = (
-                "Sheet row is missing or is no longer READY; skipping upload."
+                "Sheet row is missing or is no longer eligible; skipping upload."
             )
             print(f"Skipping Cloudinary upload for post {post_id}: {post['error']}")
             if diagnostics:
@@ -1811,10 +1865,17 @@ def upload_pipeline(diagnostics=None):
 
 def publish_pipeline(diagnostics=None):
     manifest = load_pipeline_manifest()
-    posts = [post for post in manifest["posts"] if post["status"] == "uploaded"]
+    target_post_id = target_post_id_from_environment()
+    posts = [
+        post
+        for post in manifest["posts"]
+        if post["status"] == "uploaded"
+        and (target_post_id is None or post["post_id"] == target_post_id)
+    ]
     if diagnostics:
         diagnostics.record(
             "cloudinary_manifest_loaded",
+            target_post_id=target_post_id,
             post_count=len(manifest["posts"]),
             uploaded_posts=[
                 {
@@ -1839,9 +1900,16 @@ def publish_pipeline(diagnostics=None):
         required_env("CLOUDINARY_API_SECRET"),
     )
     failures = []
+    cleanup_rows = (
+        rows
+        if target_post_id is None
+        else [row for row in rows if row["post_id"] == target_post_id]
+    )
 
     try:
-        cleanup_posted_rows(google, cloudinary, headers, rows, diagnostics)
+        cleanup_posted_rows(
+            google, cloudinary, headers, cleanup_rows, diagnostics
+        )
     except Exception as error:
         failure = redact_diagnostic_text(error)
         failures.append(f"previous cleanup: {failure}")
@@ -1856,7 +1924,7 @@ def publish_pipeline(diagnostics=None):
         )
 
     if not posts:
-        print("No fully uploaded READY posts to publish.")
+        print("No fully uploaded eligible posts to publish.")
         save_pipeline_manifest(manifest)
         if diagnostics:
             diagnostics.set_outputs(
@@ -1885,10 +1953,10 @@ def publish_pipeline(diagnostics=None):
     for post in posts:
         post_id = post["post_id"]
         row = rows_by_id.get(post_id)
-        if row is None or row["status"].upper() != "READY":
+        if row is None or not sheet_row_is_eligible(row, target_post_id):
             post["status"] = "skipped"
             post["error"] = (
-                "Sheet row is missing or is no longer READY; skipping Instagram."
+                "Sheet row is missing or is no longer eligible; skipping Instagram."
             )
             print(f"Skipping Instagram publish for post {post_id}: {post['error']}")
             if diagnostics:
@@ -2012,15 +2080,18 @@ def main(mode=None, stage=None):
     if stage != "all":
         raise ValueError("PUBLISH_STAGE must be prepare, upload, publish, or all.")
 
+    target_post_id = target_post_id_from_environment()
     service_account_json = required_env("GOOGLE_SERVICE_ACCOUNT_JSON")
     drive_parent_id = required_env("GOOGLE_DRIVE_PARENT_FOLDER_ID")
     sheet_id = required_env("GOOGLE_SHEET_ID")
     sheet_tab = required_env("GOOGLE_SHEET_TAB")
     google = GoogleApis(service_account_json, sheet_id, sheet_tab)
     headers, rows = google.read_sheet_rows()
-    ready_rows = [row for row in rows if row["status"].upper() == "READY"]
+    ready_rows = [
+        row for row in rows if sheet_row_is_eligible(row, target_post_id)
+    ]
     ready_ids = ", ".join(row["post_id"] for row in ready_rows) or "(none)"
-    print(f"READY post IDs read from Sheet: {ready_ids}")
+    print(f"Eligible post IDs read from Sheet: {ready_ids}")
 
     drive_children = google.list_children(drive_parent_id)
     folders = build_folder_map(drive_children)
@@ -2041,18 +2112,18 @@ def main(mode=None, stage=None):
         folder = folders.get(row["post_id"])
         if not folder:
             print(
-                f"Skipping READY post {row['post_id']}: no matching subfolder "
+                f"Skipping eligible post {row['post_id']}: no matching subfolder "
                 "under the configured Drive parent folder."
             )
             continue
         candidates.append((row, folder))
 
     candidate_ids = ", ".join(row["post_id"] for row, _ in candidates) or "(none)"
-    print(f"READY posts with matching Drive folders: {candidate_ids}")
+    print(f"Eligible posts with matching Drive folders: {candidate_ids}")
 
     if not candidates:
         print(
-            "No READY Sheet row with a matching Drive subfolder; "
+            "No eligible Sheet row with a matching Drive subfolder; "
             f"nothing to {'stage' if mode == 'dev' else 'publish'}."
         )
         return
@@ -2069,7 +2140,12 @@ def main(mode=None, stage=None):
         instagram = Instagram(
             instagram_user_id, instagram_access_token, graph_api_version
         )
-        cleanup_posted_rows(google, cloudinary, headers, rows)
+        cleanup_rows = (
+            rows
+            if target_post_id is None
+            else [row for row in rows if row["post_id"] == target_post_id]
+        )
+        cleanup_posted_rows(google, cloudinary, headers, cleanup_rows)
     else:
         instagram = None
 
@@ -2091,8 +2167,10 @@ def main(mode=None, stage=None):
 
     if failures:
         failed_ids = ", ".join(post_id for post_id, _ in failures)
+        post_label = "READY" if target_post_id is None else "targeted"
         raise RuntimeError(
-            f"Failed to {action} {len(failures)} READY post(s): {failed_ids}."
+            f"Failed to {action} {len(failures)} {post_label} post(s): "
+            f"{failed_ids}."
         )
 
 

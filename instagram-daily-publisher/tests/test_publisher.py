@@ -30,7 +30,9 @@ from scripts.publish_instagram import (
     publish_pipeline,
     request_with_retry,
     resolve_pipeline_artifact_path,
+    sheet_row_is_eligible,
     stage_post,
+    target_post_id_from_environment,
     upload_pipeline,
     validate_images,
     validate_prepared_artifacts,
@@ -525,6 +527,76 @@ class PublisherHelpersTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Invalid post_id"):
             validate_post_id("../outside")
         self.assertEqual(validate_post_id("00123"), "00123")
+
+    def test_targeted_dispatch_accepts_only_matching_ready_or_dispatched_rows(self):
+        with patch.dict(os.environ, {"TARGET_POST_ID": " 123 "}, clear=True):
+            target_post_id = target_post_id_from_environment()
+            self.assertEqual(target_post_id, "123")
+            self.assertTrue(
+                sheet_row_is_eligible(
+                    {"post_id": "123", "status": "DISPATCHED"},
+                    target_post_id,
+                )
+            )
+            self.assertTrue(
+                sheet_row_is_eligible(
+                    {"post_id": "123", "status": "ready"},
+                    target_post_id,
+                )
+            )
+            self.assertFalse(
+                sheet_row_is_eligible(
+                    {"post_id": "124", "status": "READY"},
+                    target_post_id,
+                )
+            )
+            self.assertFalse(
+                sheet_row_is_eligible(
+                    {"post_id": "123", "status": "POSTED"},
+                    target_post_id,
+                )
+            )
+
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(target_post_id_from_environment())
+            self.assertTrue(
+                sheet_row_is_eligible(
+                    {"post_id": "124", "status": "READY"}
+                )
+            )
+            self.assertFalse(
+                sheet_row_is_eligible(
+                    {"post_id": "123", "status": "DISPATCHED"}
+                )
+            )
+
+    def test_targeted_post_id_must_be_numeric(self):
+        with patch.dict(os.environ, {"TARGET_POST_ID": "../outside"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "Invalid post_id"):
+                target_post_id_from_environment()
+
+    def test_prepare_pipeline_fails_clearly_for_ineligible_target(self):
+        with tempfile.TemporaryDirectory() as data_dir:
+            environment = {
+                "PIPELINE_DATA_DIR": data_dir,
+                "TARGET_POST_ID": "123",
+                "GOOGLE_SERVICE_ACCOUNT_JSON": "{}",
+                "GOOGLE_SHEET_ID": "sheet-id",
+                "GOOGLE_SHEET_TAB": "Prompts",
+            }
+            with (
+                patch.dict(os.environ, environment, clear=True),
+                patch("scripts.publish_instagram.GoogleApis") as google_class,
+            ):
+                google_class.return_value.read_sheet_rows.return_value = (
+                    ["post_id", "status"],
+                    [{"post_id": "123", "status": "NEEDS_REVIEW", "_sheet_row": 2}],
+                )
+                with self.assertRaisesRegex(
+                    ValueError, "Target post 123 is not eligible.*NEEDS_REVIEW"
+                ):
+                    prepare_pipeline()
+                google_class.return_value.list_children.assert_not_called()
 
     def test_drive_folder_map_uses_leading_numeric_post_id(self):
         matching = {
@@ -1091,7 +1163,7 @@ class PublisherHelpersTests(unittest.TestCase):
             self.assertEqual(report["outputs"]["prepared_posts"], 1)
             self.assertEqual(report["outputs"]["failed_posts"], 1)
             self.assertIn(
-                "ready_post_preparation_failed",
+                "eligible_post_preparation_failed",
                 [event["event"] for event in report["events"]],
             )
             self.assertEqual(report["status"], "failed")
@@ -1102,7 +1174,7 @@ class PublisherHelpersTests(unittest.TestCase):
         image_bytes = source.getvalue()
         row = {
             "post_id": "123",
-            "status": "READY",
+            "status": "DISPATCHED",
             "caption": "Caption",
             "hashtags": "#tag",
             "ig_media_id": "",
@@ -1121,6 +1193,7 @@ class PublisherHelpersTests(unittest.TestCase):
         ]
         environment = {
             "PIPELINE_DATA_DIR": "",
+            "TARGET_POST_ID": "123",
             "GOOGLE_SERVICE_ACCOUNT_JSON": "{}",
             "GOOGLE_DRIVE_PARENT_FOLDER_ID": "parent",
             "GOOGLE_SHEET_ID": "sheet",
@@ -1400,7 +1473,7 @@ class PublisherHelpersTests(unittest.TestCase):
                 json.dump({"version": 2, "posts": [post]}, file)
             row = {
                 "post_id": "123",
-                "status": "READY",
+                "status": "DISPATCHED",
                 "caption": "Live sheet caption",
                 "hashtags": "#live",
                 "ig_media_id": "",
@@ -1412,6 +1485,7 @@ class PublisherHelpersTests(unittest.TestCase):
             }
             environment = {
                 "PIPELINE_DATA_DIR": data_dir,
+                "TARGET_POST_ID": "123",
                 "GOOGLE_SERVICE_ACCOUNT_JSON": "{}",
                 "GOOGLE_SHEET_ID": "sheet-id",
                 "GOOGLE_SHEET_TAB": "Posts",

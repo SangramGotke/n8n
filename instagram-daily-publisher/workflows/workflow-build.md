@@ -3,15 +3,23 @@
 The automation is defined in
 [`.github/workflows/instagram-publisher.yml`](../../.github/workflows/instagram-publisher.yml)
 and invokes [`scripts/publish_instagram.py`](../scripts/publish_instagram.py).
-It has a best-effort 10-minute UTC schedule and a manual `workflow_dispatch`
-trigger with `dev` and `prod` choices; manual runs default to `prod`. Every
-invocation rereads the Sheet and Drive rather than using a cached queue.
+It has a best-effort 10-minute UTC schedule, a manual `workflow_dispatch`
+trigger, and a `repository_dispatch` listener for `insta_post_ready`. Manual
+runs default to `prod` and may include a `post_id`; repository dispatch reads
+`client_payload.post_id` and runs in `prod`. Every invocation rereads the Sheet
+and Drive rather than using a cached queue.
+
+An optional target post ID limits processing to that row. Targeted requests
+accept `READY` or `DISPATCHED` status, because Apps Script marks the row
+`DISPATCHED` before sending the event. Without a target ID, scheduled and
+manual runs keep the existing behavior of selecting all `READY` rows only.
 
 The workflow separates the work into dependent jobs:
 
-- **Prepare** reads Sheet status, validates READY rows and their matching Drive
-  folders, downloads images, and compresses them individually as optimized
-  progressive JPEG (max 1440 px, quality 85, white compositing for transparency).
+- **Prepare** reads Sheet status, validates eligible READY rows or the targeted
+  DISPATCHED row and its matching Drive folder, downloads images, and compresses
+  them individually as optimized progressive JPEG (max 1440 px, quality 85,
+  white compositing for transparency).
 - **Cloudinary** uploads the compressed files one by one, saves each confirmed
   stable public ID in the Sheet, and checks that its generated public HTTPS URL
   returns JPEG data. Before any uploads for a post, every transferred image
@@ -31,9 +39,9 @@ published, failed, or skipped; a successful run with zero eligible posts is a
 no-op, not a publication.
 
 - Manual **dev** runs Prepare and Cloudinary only: it stages every eligible
-  READY row, records each public ID, and leaves the Sheet row `READY`. It never
-  calls Instagram or deletes assets. Failures are recorded and other eligible
-  posts are still attempted.
+  READY row, or the requested READY/DISPATCHED row, records each public ID, and
+  leaves the Sheet status unchanged. It never calls Instagram or deletes assets.
+  Failures are recorded and other eligible posts are still attempted.
 - Manual **prod** also runs Instagram: it publishes every eligible post with
   stable Cloudinary IDs. After Instagram confirms, it marks that row `POSTED`
   with the media ID and deletes assets.

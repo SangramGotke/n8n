@@ -1,28 +1,36 @@
 # GitHub Actions Instagram carousel publisher
 
-The workflow has two triggers: manual **Run workflow** (`workflow_dispatch`,
-defaulting to `prod`) and a scheduled `prod` run every 10 minutes
+The workflow supports three triggers: manual **Run workflow**
+(`workflow_dispatch`, defaulting to `prod`), the `insta_post_ready`
+`repository_dispatch` event, and a scheduled `prod` run every 10 minutes
 (`*/10 * * * *`, UTC). GitHub schedules are best-effort and may be delayed or
 dropped. Each invocation reads the current Sheet queue; it does not rely on a
-cached queue from a prior run. Manual runs offer two modes:
+cached queue from a prior run. Manual runs offer two modes and an optional
+`post_id` to limit processing to one row. A repository dispatch also limits
+processing to `client_payload.post_id`; without a target ID, existing behavior
+processes all eligible `READY` rows.
 
-- **dev** downloads and stages every READY post with a matching Drive folder.
-  It saves each returned Cloudinary `public_id` in the Sheet, leaves the posts
-  `READY`, and does not call Instagram or delete assets.
-- **prod** checks every READY row with a matching Drive folder, uploads the
-  compressed images using stable Cloudinary public IDs (overwriting any earlier
-  staged originals), and publishes each carousel. After Instagram confirms a
-  post, its row is marked `POSTED` with the media ID; assets are then deleted.
+- **dev** downloads and stages selected eligible posts with matching Drive
+  folders. It saves each returned Cloudinary `public_id` in the Sheet, leaves
+  the row status unchanged, and does not call Instagram or delete assets.
+- **prod** checks all `READY` rows, or only the requested `READY`/`DISPATCHED`
+  row, uploads compressed images using stable Cloudinary public IDs (overwriting
+  earlier staged originals), and publishes each carousel. After Instagram
+  confirms a post, its row is marked `POSTED` with the media ID; assets are then
+  deleted.
 
 ## Queue checks and publishing jobs
 
-Every run reads `Posts!A:Z` and checks each row's `status` without
-case-sensitivity. Only `READY` rows are candidates. Each candidate must have a
-unique numeric `post_id`, a matching direct child Drive folder named
-`<post_id> - <Topic>`, 2-10 supported image files, and a valid caption and
-hashtag list. Images are ordered by filename, case-insensitively. A missing
-matching folder is logged and written to `last_error`; invalid IDs are marked
-`NEEDS_REVIEW`. Non-READY rows are ignored.
+Every run reads `Prompts!A:Z` and checks each row's `status` without
+case-sensitivity. Untargeted runs consider `READY` rows. When a target
+`post_id` is supplied, only that row is selected, and its status may be `READY`
+or `DISPATCHED` (the Apps Script dispatch handoff); unrelated rows are never
+used as a fallback. Each candidate must have a unique numeric `post_id`, a
+matching direct child Drive folder named `<post_id> - <Topic>`, 2-10 supported
+image files, and a valid caption and hashtag list. Images are ordered by
+filename, case-insensitively. A missing matching folder is logged and written
+to `last_error`; invalid IDs are marked `NEEDS_REVIEW`. Other statuses are
+ignored.
 
 Production is split into dependent GitHub Actions jobs:
 
@@ -158,12 +166,15 @@ Instagram publishing permissions. If overriding the default API version, use a
 currently supported version.
 
 Use **Actions → Publish Instagram carousel → Run workflow** and choose `prod`
-to publish eligible `READY` rows; this is also the manual default. Choose `dev`
-only to stage compressed assets without publishing. The scheduled action runs
-in `prod` on the 10-minute UTC cron schedule and rereads the Sheet and Drive
-folders each run. GitHub may still delay or drop scheduled starts, so exact
-start times are not guaranteed. The workflow file must be on the default branch
-for the schedule to run.
+to publish eligible rows; this is also the manual default. Leave `post_id` blank
+to process all eligible `READY` rows, or enter one ID to process only that
+`READY`/`DISPATCHED` row. Choose `dev` only to stage compressed assets without
+publishing. Apps Script can trigger the `insta_post_ready` repository dispatch
+with `client_payload.post_id` and `client_payload.sheet_row`; the workflow
+selects the post by ID and accepts its `DISPATCHED` status. Repository dispatch
+and scheduled runs publish in `prod`. GitHub may delay or drop scheduled
+starts, so exact start times are not guaranteed. The workflow file must be on
+the default branch for these triggers to run.
 
 ## Publishing, failures, and recovery
 

@@ -4,13 +4,21 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Prod publishes every READY post; dev only stages assets"
+        description: "Prod publishes eligible posts; dev only stages assets"
         required: true
         type: choice
         options:
           - dev
           - prod
         default: prod
+      post_id:
+        description: "Optional READY/DISPATCHED post ID; blank processes all READY rows"
+        required: false
+        type: string
+        default: ""
+  repository_dispatch:
+    types:
+      - insta_post_ready
   schedule:
     - cron: "*/10 * * * *"
 
@@ -22,7 +30,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  PUBLISH_MODE: ${{ github.event_name == 'schedule' && 'prod' || inputs.mode }}
+  PUBLISH_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'prod' }}
+  TARGET_POST_ID: ${{ github.event.client_payload.post_id || inputs.post_id || '' }}
   PIPELINE_DATA_DIR: pipeline-data
 
 jobs:
@@ -50,7 +59,7 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r instagram-daily-publisher/requirements.txt
 
-      - name: Read Sheet and Drive queue; compress each READY post
+      - name: Read Sheet and Drive queue; compress each eligible post
         run: python instagram-daily-publisher/scripts/publish_instagram.py
 
       - name: Pass compressed images and manifest to Cloudinary job
@@ -71,7 +80,9 @@ jobs:
             echo "### Prepare job result"
             echo "- GitHub job status: \`$JOB_RESULT\`"
             if [ -f pipeline-data/reports/prepare.json ]; then
-              echo "- READY posts found: $(jq -r '.outputs.ready_posts // 0' pipeline-data/reports/prepare.json)"
+              echo "- Eligible posts selected: $(jq -r '.outputs.eligible_posts // 0' pipeline-data/reports/prepare.json)"
+              echo "- READY rows selected: $(jq -r '.outputs.ready_posts // 0' pipeline-data/reports/prepare.json)"
+              echo "- DISPATCHED rows selected: $(jq -r '.outputs.dispatched_posts // 0' pipeline-data/reports/prepare.json)"
               echo "- Posts prepared: $(jq -r '.outputs.prepared_posts // 0' pipeline-data/reports/prepare.json)"
               echo "- Posts failed: $(jq -r '.outputs.failed_posts // 0' pipeline-data/reports/prepare.json)"
               echo "- Posts skipped: $(jq -r '.outputs.skipped_posts // 0' pipeline-data/reports/prepare.json)"
