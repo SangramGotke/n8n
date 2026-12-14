@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 
 from scripts.publish_instagram import (
     Cloudinary,
+    Instagram,
     asset_folder_for,
     build_caption,
     build_folder_map,
@@ -165,6 +166,22 @@ class PublisherHelpersTests(unittest.TestCase):
                 }
             ),
         )
+
+    def test_expired_instagram_token_error_names_required_secret(self):
+        response = Mock(ok=False, status_code=401)
+        response.json.return_value = {
+            "error": {"code": 190, "error_subcode": 463}
+        }
+        session = Mock()
+        session.request.return_value = response
+        with patch("requests.Session", return_value=session):
+            instagram = Instagram("user-id", "expired-token", "v27.0")
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "OAuthException code 190, subcode 463.*INSTAGRAM_ACCESS_TOKEN",
+        ):
+            instagram.create_carousel_item("https://cloudinary.example/image.jpg")
 
     def test_asset_folder_uses_post_id_and_sanitized_caption_first_line(self):
         self.assertEqual(

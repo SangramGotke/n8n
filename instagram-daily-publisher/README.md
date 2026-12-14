@@ -104,8 +104,15 @@ Instagram media ID. Only then does the action delete the temporary Cloudinary
 assets. If a deletion fails, the IDs stay recorded and a later scheduled prod
 run retries cleanup without republishing. If publishing fails or its outcome
 is uncertain, the row becomes `NEEDS_REVIEW` and staged assets are retained;
-check Instagram before retrying and manually remove assets only after confirming
-they are no longer needed.
+check Instagram before retrying.
+
+For an Instagram HTTP 401 with OAuth error code `190` (invalid or expired
+token), replace the repository Actions secret `INSTAGRAM_ACCESS_TOKEN` with a
+fresh token from Meta. This failure is recorded as `NEEDS_REVIEW`; after
+confirming the post was not published, change the row back to `READY`. Keep
+`cloudinary_public_ids` unchanged if the source images are unchanged; prod will
+reuse those assets. If the source images changed, remove the old Cloudinary
+assets and clear their IDs before retrying.
 
 Errors fail the GitHub Actions run and are written to `last_error` when
 possible. The action never stores API credentials in the repository.
@@ -113,6 +120,6 @@ Dependencies are listed in [`requirements.txt`](requirements.txt), and focused
 offline tests are in [`tests/test_publisher.py`](tests/test_publisher.py).
 
 If a run is cancelled while the row is `PROCESSING`, check Instagram before
-changing the row. If a `NEEDS_REVIEW` post is confirmed not published and you
-want to retry it, first remove its retained Cloudinary assets using the IDs in
-`cloudinary_public_ids`, clear that field, then set the row to `READY`.
+changing the row. For any `NEEDS_REVIEW` post, only set it back to `READY` after
+confirming it was not published. Keep saved IDs when retrying the same images;
+clear them and remove the assets only when you need to replace those images.

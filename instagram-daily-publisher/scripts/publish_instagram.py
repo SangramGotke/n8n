@@ -325,6 +325,19 @@ class Instagram:
             params=params,
             timeout=60,
         )
+        if response.status_code == 401:
+            try:
+                details = response.json()
+            except ValueError:
+                details = {}
+            error = details.get("error", {}) if isinstance(details, dict) else {}
+            if isinstance(error, dict) and str(error.get("code")) == "190":
+                raise RuntimeError(
+                    f"{operation} failed (HTTP 401): Meta rejected the Instagram "
+                    f"access token (OAuthException code 190, subcode "
+                    f"{error.get('error_subcode')!r}). Replace the GitHub Actions "
+                    "secret INSTAGRAM_ACCESS_TOKEN with a fresh, valid token."
+                )
         ensure_success(response, operation)
         result = response.json()
         if "error" in result:
