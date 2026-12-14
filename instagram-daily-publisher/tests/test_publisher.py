@@ -1,13 +1,17 @@
+import json
+import os
 import unittest
+from unittest.mock import patch
 
 from scripts.publish_instagram import (
     build_caption,
     build_folder_map,
     column_letter,
+    main,
     parse_public_ids,
-    preflight_drive,
     process_post,
     public_id_for,
+    stage_post,
     validate_images,
     validate_post_id,
 )
@@ -31,11 +35,19 @@ class FakeGoogle:
 
 
 class FakeCloudinary:
-    def __init__(self):
+    def __init__(self, fail_filename=None):
         self.deleted = []
+        self.uploaded = []
+        self.fail_filename = fail_filename
 
     def upload(self, content, filename, public_id):
-        return public_id, f"https://cloudinary.example/{public_id}.jpg"
+        if filename == self.fail_filename:
+            raise RuntimeError("simulated Cloudinary outage")
+        self.uploaded.append((content, filename, public_id))
+        return public_id
+
+    def delivery_url(self, public_id):
+        return f"https://cloudinary.example/{public_id}.jpg"
 
     def delete(self, public_id):
         self.deleted.append(public_id)
@@ -80,43 +92,68 @@ class PublisherHelpersTests(unittest.TestCase):
             build_caption(caption, "extra")
 
     def test_public_ids_and_sheet_columns_are_stable(self):
-        self.assertEqual(public_id_for("post-01", "drive_file"), "ig-posts/post-01/drive_file")
+        self.assertEqual(public_id_for("123", "drive_file"), "ig-posts/123/drive_file")
         self.assertEqual(column_letter(27), "AA")
         self.assertEqual(parse_public_ids('["first","second"]'), ["first", "second"])
 
-    def test_invalid_post_id_is_rejected(self):
+    def test_post_id_must_be_numeric(self):
         with self.assertRaisesRegex(ValueError, "Invalid post_id"):
             validate_post_id("../outside")
+        self.assertEqual(validate_post_id("00123"), "00123")
+
+    def test_drive_folder_map_uses_leading_numeric_post_id(self):
+        matching = {
+            "id": "folder-id",
+            "name": "123 - Election Update",
+            "mimeType": "application/vnd.google-apps.folder",
+        }
+        unrelated = {
+            "id": "archive-id",
+            "name": "Archive",
+            "mimeType": "application/vnd.google-apps.folder",
+        }
+        self.assertEqual(build_folder_map([matching, unrelated]), {"123": matching})
+
+    def test_drive_folder_map_rejects_duplicate_post_ids(self):
+        folders = [
+            {
+                "id": "first",
+                "name": "123 - Election Update",
+                "mimeType": "application/vnd.google-apps.folder",
+            },
+            {
+                "id": "second",
+                "name": "123 - Follow-up",
+                "mimeType": "application/vnd.google-apps.folder",
+            },
+        ]
+        with self.assertRaisesRegex(ValueError, "Multiple Drive subfolders"):
+            build_folder_map(folders)
 
     def test_carousel_requires_two_through_ten_supported_images(self):
         files = [
             {"id": str(index), "name": f"{index:02}.png", "mimeType": "image/png"}
             for index in range(2)
         ]
-        self.assertEqual(len(validate_images(files, "post-01")), 2)
+        self.assertEqual(len(validate_images(files, "123")), 2)
         with self.assertRaisesRegex(ValueError, "2-10 images"):
-            validate_images(files[:1], "post-01")
+            validate_images(files[:1], "123")
         with self.assertRaisesRegex(ValueError, "2-10 images"):
-            validate_images(files * 6, "post-01")
+            validate_images(files * 6, "123")
         with self.assertRaisesRegex(ValueError, "Unsupported image type"):
             validate_images(
                 files + [{"id": "gif", "name": "animated.gif", "mimeType": "image/gif"}],
-                "post-01",
+                "123",
             )
 
     def test_assets_are_deleted_only_after_confirmed_publish(self):
-        headers = [
-            "status",
-            "last_error",
-            "cloudinary_public_ids",
-            "ig_media_id",
-        ]
+        headers = ["status", "last_error", "cloudinary_public_ids", "ig_media_id"]
         images = [
             {"id": "one", "name": "01.png", "mimeType": "image/png"},
             {"id": "two", "name": "02.png", "mimeType": "image/png"},
         ]
         row = {
-            "post_id": "post-01",
+            "post_id": "123",
             "caption": "Caption",
             "hashtags": "#tag",
             "_sheet_row": 2,
@@ -127,9 +164,7 @@ class PublisherHelpersTests(unittest.TestCase):
         google = FakeGoogle()
         cloudinary = FakeCloudinary()
 
-        process_post(
-            google, cloudinary, FakeInstagram(), headers, row, images
-        )
+        process_post(google, cloudinary, FakeInstagram(), headers, row, images)
 
         self.assertEqual(row["status"], "POSTED")
         self.assertEqual(row["ig_media_id"], "published-media")
@@ -157,37 +192,164 @@ class PublisherHelpersTests(unittest.TestCase):
         self.assertEqual(len(failed_cloudinary.deleted), 0)
         self.assertTrue(failed_row["cloudinary_public_ids"])
 
-    def test_preflight_downloads_images_from_the_matching_ready_folder(self):
+    def test_dev_stages_cloudinary_assets_and_leaves_sheet_row_ready(self):
         images = [
             {"id": "one", "name": "01.jpg", "mimeType": "image/jpeg"},
             {"id": "two", "name": "02.png", "mimeType": "image/png"},
         ]
-        google = FakeGoogle({"folder-id": images})
-        folders = build_folder_map(
-            [
-                {
-                    "id": "folder-id",
-                    "name": "post-01",
-                    "mimeType": "application/vnd.google-apps.folder",
-                }
-            ]
-        )
+        headers = ["status", "last_error", "cloudinary_public_ids"]
+        row = {
+            "post_id": "123",
+            "status": "READY",
+            "caption": "Caption",
+            "hashtags": "#tag",
+            "cloudinary_public_ids": "",
+            "_sheet_row": 2,
+        }
+        google = FakeGoogle()
+        cloudinary = FakeCloudinary()
 
-        preflight_drive(
-            google,
-            [{"post_id": "post-01", "status": "READY"}],
-            folders,
-        )
+        stage_post(google, cloudinary, headers, row, images)
 
+        self.assertEqual(row["status"], "READY")
+        self.assertEqual(
+            parse_public_ids(row["cloudinary_public_ids"]),
+            [public_id_for("123", "one"), public_id_for("123", "two")],
+        )
+        self.assertEqual(len(cloudinary.uploaded), 2)
         self.assertEqual(google.downloaded, ["one", "two"])
+        self.assertEqual(
+            [next(iter(update)) for update in google.updates],
+            ["cloudinary_public_ids", "cloudinary_public_ids"],
+        )
 
-    def test_preflight_fails_when_ready_folder_is_missing(self):
-        with self.assertRaisesRegex(RuntimeError, "No Drive subfolder"):
-            preflight_drive(
+    def test_dev_resumes_partial_staging_without_reuploading_saved_assets(self):
+        images = [
+            {"id": "one", "name": "01.jpg", "mimeType": "image/jpeg"},
+            {"id": "two", "name": "02.png", "mimeType": "image/png"},
+        ]
+        row = {
+            "post_id": "123",
+            "status": "READY",
+            "caption": "Caption",
+            "hashtags": "",
+            "cloudinary_public_ids": json.dumps([public_id_for("123", "one")]),
+            "_sheet_row": 2,
+        }
+        cloudinary = FakeCloudinary()
+
+        stage_post(
+            FakeGoogle(),
+            cloudinary,
+            ["status", "last_error", "cloudinary_public_ids"],
+            row,
+            images,
+        )
+
+        self.assertEqual(len(cloudinary.uploaded), 1)
+        self.assertEqual(cloudinary.uploaded[0][2], public_id_for("123", "two"))
+        self.assertEqual(row["status"], "READY")
+
+    def test_dev_failure_retains_saved_assets_and_ready_status(self):
+        images = [
+            {"id": "one", "name": "01.jpg", "mimeType": "image/jpeg"},
+            {"id": "two", "name": "02.png", "mimeType": "image/png"},
+        ]
+        row = {
+            "post_id": "123",
+            "status": "READY",
+            "caption": "Caption",
+            "hashtags": "",
+            "cloudinary_public_ids": "",
+            "_sheet_row": 2,
+        }
+
+        with self.assertRaisesRegex(RuntimeError, "simulated Cloudinary outage"):
+            stage_post(
                 FakeGoogle(),
-                [{"post_id": "post-01", "status": "READY"}],
-                {},
+                FakeCloudinary(fail_filename="02.png"),
+                ["status", "last_error", "cloudinary_public_ids"],
+                row,
+                images,
             )
+
+        self.assertEqual(row["status"], "READY")
+        self.assertEqual(
+            parse_public_ids(row["cloudinary_public_ids"]),
+            [public_id_for("123", "one")],
+        )
+        self.assertIn("simulated Cloudinary outage", row["last_error"])
+
+    def test_prod_reuses_staged_assets_and_uploads_only_missing_images(self):
+        images = [
+            {"id": "one", "name": "01.jpg", "mimeType": "image/jpeg"},
+            {"id": "two", "name": "02.png", "mimeType": "image/png"},
+        ]
+        headers = ["status", "last_error", "cloudinary_public_ids", "ig_media_id"]
+        staged_id = public_id_for("123", "one")
+        row = {
+            "post_id": "123",
+            "caption": "Caption",
+            "hashtags": "",
+            "_sheet_row": 2,
+            "status": "READY",
+            "last_error": "",
+            "cloudinary_public_ids": json.dumps([staged_id]),
+        }
+        cloudinary = FakeCloudinary()
+        instagram = FakeInstagram()
+
+        process_post(FakeGoogle(), cloudinary, instagram, headers, row, images)
+
+        self.assertEqual(len(cloudinary.uploaded), 1)
+        self.assertEqual(cloudinary.uploaded[0][2], public_id_for("123", "two"))
+        self.assertEqual(instagram.children[0], "one.jpg")
+        self.assertEqual(row["status"], "POSTED")
+
+    def test_stage_rejects_ids_that_do_not_match_current_drive_images(self):
+        row = {
+            "post_id": "123",
+            "status": "READY",
+            "caption": "Caption",
+            "hashtags": "",
+            "cloudinary_public_ids": json.dumps(["ig-posts/123/old-file"]),
+            "_sheet_row": 2,
+        }
+        images = [
+            {"id": "one", "name": "01.jpg", "mimeType": "image/jpeg"},
+            {"id": "two", "name": "02.png", "mimeType": "image/png"},
+        ]
+        with self.assertRaisesRegex(ValueError, "do not match"):
+            stage_post(
+                FakeGoogle(),
+                FakeCloudinary(),
+                ["status", "last_error", "cloudinary_public_ids"],
+                row,
+                images,
+            )
+
+    def test_dev_mode_does_not_require_or_construct_instagram_client(self):
+        environment = {
+            "GOOGLE_SERVICE_ACCOUNT_JSON": "{}",
+            "GOOGLE_DRIVE_PARENT_FOLDER_ID": "drive-parent",
+            "GOOGLE_SHEET_ID": "sheet-id",
+            "GOOGLE_SHEET_TAB": "Posts",
+            "CLOUDINARY_CLOUD_NAME": "cloud",
+            "CLOUDINARY_API_KEY": "key",
+            "CLOUDINARY_API_SECRET": "secret",
+        }
+        with (
+            patch.dict(os.environ, environment, clear=True),
+            patch("scripts.publish_instagram.GoogleApis") as google_class,
+            patch("scripts.publish_instagram.Cloudinary"),
+            patch("scripts.publish_instagram.Instagram") as instagram_class,
+        ):
+            google_class.return_value.read_sheet_rows.return_value = ([], [])
+            google_class.return_value.list_children.return_value = []
+
+            main("dev")
+
+        instagram_class.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -35,11 +35,8 @@ def required_env(name):
 
 
 def validate_post_id(post_id):
-    if not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", post_id):
-        raise ValueError(
-            f"Invalid post_id {post_id!r}; use 1-80 letters, digits, dots, "
-            "underscores, or hyphens."
-        )
+    if not re.fullmatch(r"\d{1,80}", post_id):
+        raise ValueError(f"Invalid post_id {post_id!r}; use 1-80 digits.")
     return post_id
 
 
@@ -229,7 +226,7 @@ class Cloudinary:
         params = {
             "timestamp": str(int(time.time())),
             "public_id": public_id,
-            "overwrite": "false",
+            "overwrite": "true",
             "unique_filename": "false",
         }
         data = {
@@ -246,12 +243,18 @@ class Cloudinary:
         )
         ensure_success(response, f"Upload image {filename} to Cloudinary")
         result = response.json()
-        secure_url = result.get("secure_url", "")
-        if not secure_url.startswith("https://"):
-            raise RuntimeError(f"Cloudinary returned no public HTTPS URL for {filename}.")
-        # Instagram's carousel image URL must serve JPEG, even when Drive holds PNG/WebP.
-        image_url = secure_url.replace("/upload/", "/upload/f_jpg/", 1)
-        return result["public_id"], image_url
+        returned_public_id = result.get("public_id")
+        if not returned_public_id:
+            raise RuntimeError(f"Cloudinary returned no public ID for {filename}.")
+        return returned_public_id
+
+    def delivery_url(self, public_id):
+        cloud_name = quote(self.cloud_name, safe="")
+        escaped_public_id = quote(public_id, safe="/")
+        return (
+            f"https://res.cloudinary.com/{cloud_name}/image/upload/"
+            f"f_jpg/{escaped_public_id}.jpg"
+        )
 
     def delete(self, public_id):
         import requests
@@ -392,70 +395,17 @@ def build_folder_map(drive_children):
     for child in drive_children:
         if child.get("mimeType") != "application/vnd.google-apps.folder":
             continue
-        if child["name"] in folders:
+        match = re.fullmatch(r"(\d+)\s+-\s+(.+)", child.get("name", "").strip())
+        if not match:
+            continue
+        post_id = match.group(1)
+        if post_id in folders:
             raise ValueError(
-                f"Multiple Drive subfolders are named {child['name']!r}; "
-                "post folder names must be unique."
+                f"Multiple Drive subfolders match post_id {post_id!r}; "
+                "numeric post IDs must be unique."
             )
-        folders[child["name"]] = child
+        folders[post_id] = child
     return folders
-
-
-def preflight_drive(google, rows, folders):
-    errors = []
-    checked_folders = set()
-    for row in rows:
-        status = row["status"].upper()
-        post_id = row["post_id"]
-        if status not in {"READY", "DRAFT"} or not post_id:
-            continue
-        try:
-            validate_post_id(post_id)
-        except ValueError as error:
-            errors.append(str(error))
-            continue
-
-        folder = folders.get(post_id)
-        if not folder:
-            message = f"No Drive subfolder named {post_id!r}."
-            if status == "READY":
-                errors.append(message)
-            else:
-                print(f"Draft skipped: {message}")
-            continue
-
-        checked_folders.add(post_id)
-        try:
-            images = validate_images(google.list_children(folder["id"]), post_id)
-        except ValueError as error:
-            errors.append(str(error))
-            continue
-
-        for image in images:
-            try:
-                content = google.download_drive_file(image["id"])
-            except Exception as error:
-                errors.append(
-                    f"Cannot download {image['name']!r} in {post_id!r}: {error}"
-                )
-                continue
-            print(
-                f"Drive OK: {post_id}/{image['name']} "
-                f"({image['mimeType']}, {len(content)} bytes)"
-            )
-
-    unmatched = sorted(set(folders) - checked_folders)
-    if unmatched:
-        print(f"Drive subfolders without a DRAFT/READY Sheet row: {', '.join(unmatched)}")
-    if not checked_folders and not errors:
-        errors.append(
-            "No Drive subfolder matched a DRAFT or READY Sheet row; add a matching "
-            "post_id and folder before using preflight."
-        )
-
-    if errors:
-        raise RuntimeError("Drive preflight failed: " + " | ".join(errors))
-    print("Drive and Sheet preflight passed. No Cloudinary upload or Instagram post was made.")
 
 
 def set_status(google, headers, row, status, **updates):
@@ -496,37 +446,107 @@ def cleanup_posted_rows(google, cloudinary, headers, rows):
         print(f"Finished Cloudinary cleanup for previously published post {row['post_id']}.")
 
 
+def staged_public_ids(row, images):
+    public_ids = parse_public_ids(row.get("cloudinary_public_ids", ""))
+    expected_ids = [public_id_for(row["post_id"], image["id"]) for image in images]
+    if len(public_ids) > len(expected_ids) or public_ids != expected_ids[:len(public_ids)]:
+        raise ValueError(
+            "Saved Cloudinary assets do not match the current Drive image order. "
+            "Review the staged IDs before continuing."
+        )
+    return public_ids, expected_ids
+
+
+def stage_post(google, cloudinary, headers, row, drive_files):
+    post_id = row["post_id"]
+    try:
+        validate_post_id(post_id)
+        images = validate_images(drive_files, post_id)
+        build_caption(row["caption"], row["hashtags"])
+        public_ids, expected_ids = staged_public_ids(row, images)
+
+        for index in range(len(public_ids), len(images)):
+            image = images[index]
+            content = google.download_drive_file(image["id"])
+            returned_public_id = cloudinary.upload(
+                content, image["name"], expected_ids[index]
+            )
+            public_ids.append(returned_public_id)
+            google.update_row(
+                headers,
+                row["_sheet_row"],
+                {
+                    "cloudinary_public_ids": json.dumps(public_ids),
+                    "last_error": "",
+                },
+            )
+            row["cloudinary_public_ids"] = json.dumps(public_ids)
+            row["last_error"] = ""
+            if returned_public_id != expected_ids[index]:
+                raise RuntimeError(
+                    "Cloudinary returned an unexpected public ID; the ID was "
+                    "saved to the Sheet for safe recovery."
+                )
+    except Exception as error:
+        message = f"{type(error).__name__}: {error}"[:1000]
+        try:
+            google.update_row(
+                headers, row["_sheet_row"], {"last_error": message}
+            )
+            row["last_error"] = message
+        except Exception as sheet_error:
+            raise RuntimeError(
+                f"Cloudinary staging failed ({message}); also failed to record "
+                f"the error in Google Sheets: {sheet_error}"
+            ) from error
+        raise
+
+    print(
+        f"Staged {len(public_ids)} Cloudinary assets for post {post_id}; "
+        "the Sheet row remains READY."
+    )
+
+
 def process_post(google, cloudinary, instagram, headers, row, drive_files):
     post_id = row["post_id"]
-    set_status(
-        google,
-        headers,
-        row,
-        "PROCESSING",
-        ig_media_id="",
-        last_error="",
-        cloudinary_public_ids="",
-    )
-    public_ids = []
+    public_ids = parse_public_ids(row.get("cloudinary_public_ids", ""))
 
     try:
         validate_post_id(post_id)
         images = validate_images(drive_files, post_id)
         caption = build_caption(row["caption"], row["hashtags"])
-        public_ids = [public_id_for(post_id, image["id"]) for image in images]
+        public_ids, expected_ids = staged_public_ids(row, images)
         set_status(
             google,
             headers,
             row,
             "PROCESSING",
+            ig_media_id="",
             last_error="",
-            cloudinary_public_ids=json.dumps(public_ids),
         )
 
         image_urls = []
-        for image, public_id in zip(images, public_ids):
-            content = google.download_drive_file(image["id"])
-            _, image_url = cloudinary.upload(content, image["name"], public_id)
+        for index, image in enumerate(images):
+            if index < len(public_ids):
+                image_url = cloudinary.delivery_url(public_ids[index])
+            else:
+                content = google.download_drive_file(image["id"])
+                returned_public_id = cloudinary.upload(
+                    content, image["name"], expected_ids[index]
+                )
+                public_ids.append(returned_public_id)
+                google.update_row(
+                    headers,
+                    row["_sheet_row"],
+                    {"cloudinary_public_ids": json.dumps(public_ids)},
+                )
+                row["cloudinary_public_ids"] = json.dumps(public_ids)
+                if returned_public_id != expected_ids[index]:
+                    raise RuntimeError(
+                        "Cloudinary returned an unexpected public ID; the ID was "
+                        "saved to the Sheet for safe recovery."
+                    )
+                image_url = cloudinary.delivery_url(returned_public_id)
             image_urls.append(image_url)
 
         children = []
@@ -574,7 +594,11 @@ def process_post(google, cloudinary, instagram, headers, row, drive_files):
     print(f"Published post {post_id} as Instagram media {instagram_media_id}.")
 
 
-def main():
+def main(mode=None):
+    mode = (mode or os.environ.get("PUBLISH_MODE", "")).strip().lower()
+    if mode not in {"dev", "prod"}:
+        raise ValueError("PUBLISH_MODE must be either 'dev' or 'prod'.")
+
     service_account_json = required_env("GOOGLE_SERVICE_ACCOUNT_JSON")
     drive_parent_id = required_env("GOOGLE_DRIVE_PARENT_FOLDER_ID")
     sheet_id = required_env("GOOGLE_SHEET_ID")
@@ -584,20 +608,21 @@ def main():
     drive_children = google.list_children(drive_parent_id)
     folders = build_folder_map(drive_children)
 
-    if os.environ.get("PREFLIGHT_ONLY", "").strip().lower() == "true":
-        preflight_drive(google, rows, folders)
-        return
-
     cloud_name = required_env("CLOUDINARY_CLOUD_NAME")
     cloud_api_key = required_env("CLOUDINARY_API_KEY")
     cloud_api_secret = required_env("CLOUDINARY_API_SECRET")
-    instagram_user_id = required_env("INSTAGRAM_USER_ID")
-    instagram_access_token = required_env("INSTAGRAM_ACCESS_TOKEN")
-    graph_api_version = required_env("META_GRAPH_API_VERSION")
-
     cloudinary = Cloudinary(cloud_name, cloud_api_key, cloud_api_secret)
-    instagram = Instagram(instagram_user_id, instagram_access_token, graph_api_version)
-    cleanup_posted_rows(google, cloudinary, headers, rows)
+
+    if mode == "prod":
+        instagram_user_id = required_env("INSTAGRAM_USER_ID")
+        instagram_access_token = required_env("INSTAGRAM_ACCESS_TOKEN")
+        graph_api_version = required_env("META_GRAPH_API_VERSION")
+        instagram = Instagram(
+            instagram_user_id, instagram_access_token, graph_api_version
+        )
+        cleanup_posted_rows(google, cloudinary, headers, rows)
+    else:
+        instagram = None
 
     ready_rows = [
         row for row in rows if row["status"].upper() == "READY"
@@ -612,7 +637,6 @@ def main():
                 row,
                 "NEEDS_REVIEW",
                 last_error=str(error)[:1000],
-                cloudinary_public_ids="",
             )
             continue
         folder = folders.get(row["post_id"])
@@ -624,10 +648,16 @@ def main():
             continue
 
         drive_files = google.list_children(folder["id"])
-        process_post(google, cloudinary, instagram, headers, row, drive_files)
+        if mode == "dev":
+            stage_post(google, cloudinary, headers, row, drive_files)
+        else:
+            process_post(google, cloudinary, instagram, headers, row, drive_files)
         return
 
-    print("No READY Sheet row with a matching Drive subfolder; nothing to publish.")
+    print(
+        f"No READY Sheet row with a matching Drive subfolder; "
+        f"nothing to {'stage' if mode == 'dev' else 'publish'}."
+    )
 
 
 if __name__ == "__main__":

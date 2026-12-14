@@ -4,13 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Preflight checks Drive/Sheet access only; publish sends a carousel"
+        description: "Dev stages Cloudinary assets only; prod also publishes to Instagram"
         required: true
         type: choice
         options:
-          - preflight
-          - publish
-        default: preflight
+          - dev
+          - prod
+        default: dev
   schedule:
     - cron: "*/15 * * * *"
 
@@ -36,7 +36,7 @@ jobs:
       INSTAGRAM_USER_ID: ${{ vars.INSTAGRAM_USER_ID }}
       INSTAGRAM_ACCESS_TOKEN: ${{ secrets.INSTAGRAM_ACCESS_TOKEN }}
       META_GRAPH_API_VERSION: ${{ vars.META_GRAPH_API_VERSION }}
-      PREFLIGHT_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'preflight' }}
+      PUBLISH_MODE: ${{ github.event_name == 'schedule' && 'prod' || inputs.mode }}
 
     steps:
       - name: Check out publisher
@@ -52,5 +52,5 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r instagram-daily-publisher/requirements.txt
 
-      - name: Check Drive queue and publish one carousel
+      - name: Stage assets or publish one carousel
         run: python instagram-daily-publisher/scripts/publish_instagram.py
