@@ -3,21 +3,38 @@
 The automation is defined in
 [`.github/workflows/instagram-publisher.yml`](../../.github/workflows/instagram-publisher.yml)
 and invokes [`scripts/publish_instagram.py`](../scripts/publish_instagram.py).
-It has a 10-minute schedule and a manual `workflow_dispatch` trigger with
-`dev` and `prod` choices.
+It has a best-effort 10-minute UTC schedule and a manual `workflow_dispatch`
+trigger with `dev` and `prod` choices; manual runs default to `prod`. Every
+invocation rereads the Sheet and Drive rather than using a cached queue.
 
-- Manual **dev** uploads Drive images to Cloudinary and records each returned
-  public ID while leaving the Sheet row `READY`. It never calls Instagram or
-  deletes Cloudinary assets.
-- Manual **prod** checks every eligible READY row, reuses recorded assets,
-  uploads missing ones, and publishes each carousel. Once Instagram confirms
-  publication, it marks that row `POSTED` with the media ID and deletes assets.
-- Manual **dev** stages every READY row with a matching Drive folder. A staging
-  failure is recorded for that row, and remaining eligible rows are still
-  attempted; the workflow reports failure if any post could not be staged.
+The workflow separates the work into dependent jobs:
+
+- **Prepare** reads Sheet status, validates READY rows and their matching Drive
+  folders, downloads images, and compresses them individually as optimized
+  progressive JPEG (max 1440 px, quality 85, white compositing for transparency).
+- **Cloudinary** uploads the compressed files one by one, saves each confirmed
+  stable public ID in the Sheet, and checks that its generated public HTTPS URL
+  returns JPEG data. Job artifacts pass the manifest and compressed files
+  between jobs and expire after one day.
+- **Instagram** runs only in prod, waits 7 seconds after Cloudinary, rereads
+  caption and hashtags from the Sheet, creates and polls carousel containers,
+  publishes, then marks confirmed posts `POSTED` with the media ID.
+
+- Manual **dev** runs Prepare and Cloudinary only: it stages every eligible
+  READY row, records each public ID, and leaves the Sheet row `READY`. It never
+  calls Instagram or deletes assets. Failures are recorded and other eligible
+  posts are still attempted.
+- Manual **prod** also runs Instagram: it publishes every eligible post with
+  stable Cloudinary IDs. After Instagram confirms, it marks that row `POSTED`
+  with the media ID and deletes assets.
 - Scheduled polls select `prod` mode and attempt every READY Sheet row with a
   matching Drive folder. Failed rows are reported and do not prevent other
   eligible rows from being attempted.
+
+Transient network and 408/425/429/5xx failures are retried up to four times with
+exponential backoff and jitter for Google APIs and idempotent Cloudinary
+operations. Instagram status reads are retried; Instagram create/publish POSTs
+are not replayed after ambiguous outcomes, to avoid duplicate posts.
 
 Configure the repository variables and secrets listed in the root
 [README](../README.md). A Sheet `post_id` must be numeric and maps to the
@@ -25,6 +42,5 @@ leading digits in a Drive folder named `<post_id> - <Topic Title>`. Keep the
 Sheet's `cloudinary_public_ids` field unchanged; it stores a JSON array in image
 order. In Cloudinary Dynamic Folder mode, each post uses the stable folder
 `instagram/<post_id> - <sanitized caption first line>`. Previously staged assets
-whose IDs are saved in the Sheet are moved into that folder before reuse; their
-public IDs and delivery URLs remain unchanged. No n8n or Make.com scenario is
-used.
+are overwritten at their stable public IDs with compressed image content and
+uploaded directly into that folder. No n8n or Make.com scenario is used.

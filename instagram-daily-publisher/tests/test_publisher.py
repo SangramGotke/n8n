@@ -1,7 +1,12 @@
 import json
 import os
+import tempfile
 import unittest
+from io import BytesIO
+from pathlib import Path
 from unittest.mock import Mock, patch
+
+from PIL import Image
 
 from scripts.publish_instagram import (
     Cloudinary,
@@ -10,12 +15,18 @@ from scripts.publish_instagram import (
     build_caption,
     build_folder_map,
     column_letter,
+    compress_image,
+    load_pipeline_manifest,
     main,
     meta_graph_api_version,
     parse_public_ids,
+    prepare_pipeline,
     process_post,
     public_id_for,
+    publish_pipeline,
+    request_with_retry,
     stage_post,
+    upload_pipeline,
     validate_images,
     validate_post_id,
 )
@@ -83,6 +94,31 @@ class FakeInstagram:
 
 
 class PublisherHelpersTests(unittest.TestCase):
+    def test_compress_image_resizes_and_flattens_transparency(self):
+        source = BytesIO()
+        image = Image.new("RGBA", (2880, 1440), (0, 0, 0, 0))
+        image.putpixel((1440, 720), (255, 0, 0, 255))
+        image.save(source, format="PNG")
+
+        compressed = compress_image(source.getvalue(), "transparent.png")
+
+        with Image.open(BytesIO(compressed)) as result:
+            self.assertEqual(result.format, "JPEG")
+            self.assertEqual(result.size, (1440, 720))
+            self.assertTrue(result.info.get("progressive"))
+            self.assertGreater(result.convert("RGB").getpixel((0, 0))[0], 240)
+
+    def test_request_with_retry_retries_transient_server_errors(self):
+        unavailable = Mock(status_code=503)
+        success = Mock(status_code=200)
+        send = Mock(side_effect=[unavailable, success])
+
+        with patch("scripts.publish_instagram.time.sleep"):
+            response = request_with_retry(send, "test API request")
+
+        self.assertIs(response, success)
+        self.assertEqual(send.call_count, 2)
+
     def test_build_caption_formats_hashtags(self):
         self.assertEqual(
             build_caption("A caption", "#one, two"),
@@ -112,7 +148,7 @@ class PublisherHelpersTests(unittest.TestCase):
         )
 
     def test_cloudinary_upload_uses_basic_auth_without_manual_signature(self):
-        response = Mock(ok=True)
+        response = Mock(ok=True, status_code=200)
         response.json.return_value = {"public_id": "ig-posts/123/image-id"}
         with patch("requests.post", return_value=response) as post:
             cloudinary = Cloudinary("cloud", "key", "secret")
@@ -139,7 +175,7 @@ class PublisherHelpersTests(unittest.TestCase):
         self.assertNotIn("timestamp", kwargs["data"])
 
     def test_cloudinary_move_uses_explicit_with_signed_asset_folder(self):
-        response = Mock(ok=True)
+        response = Mock(ok=True, status_code=200)
         with (
             patch("requests.post", return_value=response) as post,
             patch("scripts.publish_instagram.time.time", return_value=1234567890),
@@ -172,6 +208,26 @@ class PublisherHelpersTests(unittest.TestCase):
             ),
         )
 
+    def test_cloudinary_delivery_url_checks_public_jpeg_response(self):
+        response = Mock(
+            ok=True,
+            status_code=200,
+            headers={"Content-Type": "image/jpeg; charset=binary"},
+        )
+        response.iter_content.return_value = iter([b"\xff\xd8\xff"])
+        with patch("requests.get", return_value=response) as get:
+            Cloudinary("cloud", "key", "secret").verify_delivery_url(
+                "ig-posts/123/image-id"
+            )
+
+        get.assert_called_once_with(
+            "https://res.cloudinary.com/cloud/image/upload/"
+            "f_jpg/ig-posts/123/image-id.jpg",
+            stream=True,
+            timeout=(15, 60),
+        )
+        response.close.assert_called_once()
+
     def test_expired_instagram_token_error_names_required_secret(self):
         response = Mock(ok=False, status_code=401)
         response.json.return_value = {
@@ -187,6 +243,19 @@ class PublisherHelpersTests(unittest.TestCase):
             "OAuthException code 190, subcode 463.*INSTAGRAM_ACCESS_TOKEN",
         ):
             instagram.create_carousel_item("https://cloudinary.example/image.jpg")
+
+    def test_instagram_post_is_not_replayed_after_ambiguous_server_error(self):
+        response = Mock(ok=False, status_code=503)
+        response.json.return_value = {"error": {"message": "temporary failure"}}
+        session = Mock()
+        session.request.return_value = response
+        with patch("requests.Session", return_value=session):
+            instagram = Instagram("user-id", "token", "v27.0")
+
+        with self.assertRaisesRegex(RuntimeError, "HTTP 503"):
+            instagram.create_carousel_item("https://cloudinary.example/image.jpg")
+
+        self.assertEqual(session.request.call_count, 1)
 
     def test_asset_folder_uses_post_id_and_sanitized_caption_first_line(self):
         self.assertEqual(
@@ -450,6 +519,366 @@ class PublisherHelpersTests(unittest.TestCase):
                 row,
                 images,
             )
+
+    def test_prepare_pipeline_compresses_images_and_writes_manifest(self):
+        source = BytesIO()
+        Image.new("RGB", (2880, 1440), "blue").save(source, format="PNG")
+        row = {
+            "post_id": "123",
+            "status": "READY",
+            "caption": "Caption",
+            "hashtags": "#tag",
+            "ig_media_id": "",
+            "last_error": "",
+            "cloudinary_public_ids": "",
+            "_sheet_row": 2,
+        }
+        folder = {
+            "id": "post-folder",
+            "name": "123 - Topic",
+            "mimeType": "application/vnd.google-apps.folder",
+        }
+        images = [
+            {"id": "file-a", "name": "01.png", "mimeType": "image/png"},
+            {"id": "file-b", "name": "02.png", "mimeType": "image/png"},
+        ]
+        environment = {
+            "GOOGLE_SERVICE_ACCOUNT_JSON": "{}",
+            "GOOGLE_DRIVE_PARENT_FOLDER_ID": "drive-parent",
+            "GOOGLE_SHEET_ID": "sheet-id",
+            "GOOGLE_SHEET_TAB": "Posts",
+            "PIPELINE_DATA_DIR": tempfile.mkdtemp(),
+        }
+        try:
+            with (
+                patch.dict(os.environ, environment, clear=True),
+                patch("scripts.publish_instagram.GoogleApis") as google_class,
+            ):
+                google = google_class.return_value
+                google.read_sheet_rows.return_value = (
+                    [
+                        "post_id",
+                        "status",
+                        "caption",
+                        "hashtags",
+                        "ig_media_id",
+                        "last_error",
+                        "cloudinary_public_ids",
+                    ],
+                    [row],
+                )
+                google.list_children.side_effect = [[folder], images]
+                google.download_drive_file.return_value = source.getvalue()
+
+                prepare_pipeline()
+                manifest = load_pipeline_manifest()
+
+            post = manifest["posts"][0]
+            self.assertEqual(post["status"], "prepared")
+            self.assertEqual(len(post["images"]), 2)
+            output_path = Path(environment["PIPELINE_DATA_DIR"]) / post["images"][0][
+                "artifact_path"
+            ]
+            with Image.open(output_path) as compressed:
+                self.assertEqual(compressed.size, (1440, 720))
+                self.assertEqual(compressed.format, "JPEG")
+        finally:
+            import shutil
+
+            shutil.rmtree(environment["PIPELINE_DATA_DIR"])
+
+    def test_prepare_pipeline_writes_manifest_before_google_api_failure(self):
+        with tempfile.TemporaryDirectory() as data_dir:
+            with (
+                patch.dict(
+                    os.environ,
+                    {"PIPELINE_DATA_DIR": data_dir},
+                    clear=True,
+                ),
+                patch(
+                    "scripts.publish_instagram.google_from_environment",
+                    side_effect=RuntimeError("simulated Google API setup failure"),
+                ),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "simulated Google API"):
+                    prepare_pipeline()
+
+                self.assertEqual(
+                    load_pipeline_manifest(), {"version": 1, "posts": []}
+                )
+
+    def test_upload_pipeline_records_ids_and_verifies_delivery_urls(self):
+        with tempfile.TemporaryDirectory() as data_dir:
+            image_path = Path(data_dir) / "image.jpg"
+            image_path.write_bytes(b"compressed-jpeg")
+            second_image_path = Path(data_dir) / "image-2.jpg"
+            second_image_path.write_bytes(b"compressed-jpeg-2")
+            post = {
+                "post_id": "123",
+                "status": "prepared",
+                "images": [
+                    {
+                        "id": "file-a",
+                        "name": "01.png",
+                        "mimeType": "image/png",
+                        "artifact_path": "image.jpg",
+                        "compressed_bytes": len(b"compressed-jpeg"),
+                    },
+                    {
+                        "id": "file-b",
+                        "name": "02.png",
+                        "mimeType": "image/png",
+                        "artifact_path": "image-2.jpg",
+                        "compressed_bytes": len(b"compressed-jpeg-2"),
+                    },
+                ],
+            }
+            manifest = {"version": 1, "posts": [post]}
+            with (Path(data_dir) / "manifest.json").open("w", encoding="utf-8") as file:
+                json.dump(manifest, file)
+            row = {
+                "post_id": "123",
+                "status": "READY",
+                "caption": "Caption",
+                "hashtags": "#tag",
+                "cloudinary_public_ids": "",
+                "_sheet_row": 2,
+            }
+            environment = {
+                "PIPELINE_DATA_DIR": data_dir,
+                "GOOGLE_SERVICE_ACCOUNT_JSON": "{}",
+                "GOOGLE_SHEET_ID": "sheet-id",
+                "GOOGLE_SHEET_TAB": "Posts",
+                "CLOUDINARY_CLOUD_NAME": "cloud",
+                "CLOUDINARY_API_KEY": "key",
+                "CLOUDINARY_API_SECRET": "secret",
+            }
+            expected_ids = [
+                public_id_for("123", "file-a"),
+                public_id_for("123", "file-b"),
+            ]
+            with (
+                patch.dict(os.environ, environment, clear=True),
+                patch("scripts.publish_instagram.GoogleApis") as google_class,
+                patch("scripts.publish_instagram.Cloudinary") as cloudinary_class,
+            ):
+                google = google_class.return_value
+                google.read_sheet_rows.return_value = (
+                    ["post_id", "status", "caption", "hashtags", "cloudinary_public_ids"],
+                    [row],
+                )
+                cloudinary = cloudinary_class.return_value
+                cloudinary.upload.side_effect = expected_ids
+
+                upload_pipeline()
+                output_manifest = load_pipeline_manifest()
+
+            self.assertEqual(output_manifest["posts"][0]["status"], "uploaded")
+            self.assertEqual(output_manifest["posts"][0]["public_ids"], expected_ids)
+            self.assertEqual(
+                cloudinary.verify_delivery_url.call_args_list,
+                [unittest.mock.call(public_id) for public_id in expected_ids],
+            )
+            self.assertEqual(
+                json.loads(google.update_row.call_args.args[2]["cloudinary_public_ids"]),
+                expected_ids,
+            )
+
+    def test_upload_pipeline_keeps_confirmed_ids_when_later_image_fails(self):
+        with tempfile.TemporaryDirectory() as data_dir:
+            for name in ("image.jpg", "image-2.jpg"):
+                (Path(data_dir) / name).write_bytes(b"compressed-jpeg")
+            post = {
+                "post_id": "123",
+                "status": "prepared",
+                "images": [
+                    {
+                        "id": file_id,
+                        "name": f"{index:02}.png",
+                        "mimeType": "image/png",
+                        "artifact_path": artifact_path,
+                    }
+                    for index, (file_id, artifact_path) in enumerate(
+                        (("file-a", "image.jpg"), ("file-b", "image-2.jpg")),
+                        start=1,
+                    )
+                ],
+            }
+            with (Path(data_dir) / "manifest.json").open("w", encoding="utf-8") as file:
+                json.dump({"version": 1, "posts": [post]}, file)
+            row = {
+                "post_id": "123",
+                "status": "READY",
+                "caption": "Caption",
+                "hashtags": "",
+                "cloudinary_public_ids": "",
+                "_sheet_row": 2,
+            }
+            environment = {
+                "PIPELINE_DATA_DIR": data_dir,
+                "GOOGLE_SERVICE_ACCOUNT_JSON": "{}",
+                "GOOGLE_SHEET_ID": "sheet-id",
+                "GOOGLE_SHEET_TAB": "Posts",
+                "CLOUDINARY_CLOUD_NAME": "cloud",
+                "CLOUDINARY_API_KEY": "key",
+                "CLOUDINARY_API_SECRET": "secret",
+            }
+            first_id = public_id_for("123", "file-a")
+            with (
+                patch.dict(os.environ, environment, clear=True),
+                patch("scripts.publish_instagram.GoogleApis") as google_class,
+                patch("scripts.publish_instagram.Cloudinary") as cloudinary_class,
+            ):
+                google = google_class.return_value
+                google.read_sheet_rows.return_value = (
+                    ["post_id", "status", "caption", "hashtags", "cloudinary_public_ids"],
+                    [row],
+                )
+                cloudinary_class.return_value.upload.side_effect = [
+                    first_id,
+                    RuntimeError("simulated Cloudinary outage"),
+                ]
+
+                with self.assertRaisesRegex(RuntimeError, "upload failed"):
+                    upload_pipeline()
+                output_manifest = load_pipeline_manifest()
+
+            self.assertEqual(
+                json.loads(google.update_row.call_args_list[0].args[2]["cloudinary_public_ids"]),
+                [first_id],
+            )
+            self.assertEqual(
+                output_manifest["posts"][0]["status"],
+                "upload_failed",
+            )
+            self.assertEqual(row["last_error"], "RuntimeError: simulated Cloudinary outage")
+
+    def test_publish_pipeline_waits_and_uses_sheet_caption_and_hashtags(self):
+        with tempfile.TemporaryDirectory() as data_dir:
+            post = {
+                "post_id": "123",
+                "status": "uploaded",
+                "images": [
+                    {"id": "file-a", "name": "01.jpg", "mimeType": "image/jpeg"},
+                    {"id": "file-b", "name": "02.jpg", "mimeType": "image/jpeg"},
+                ],
+            }
+            with (Path(data_dir) / "manifest.json").open("w", encoding="utf-8") as file:
+                json.dump({"version": 1, "posts": [post]}, file)
+            row = {
+                "post_id": "123",
+                "status": "READY",
+                "caption": "Live sheet caption",
+                "hashtags": "#live",
+                "ig_media_id": "",
+                "last_error": "",
+                "cloudinary_public_ids": json.dumps(
+                    [public_id_for("123", "file-a"), public_id_for("123", "file-b")]
+                ),
+                "_sheet_row": 2,
+            }
+            environment = {
+                "PIPELINE_DATA_DIR": data_dir,
+                "GOOGLE_SERVICE_ACCOUNT_JSON": "{}",
+                "GOOGLE_SHEET_ID": "sheet-id",
+                "GOOGLE_SHEET_TAB": "Posts",
+                "CLOUDINARY_CLOUD_NAME": "cloud",
+                "CLOUDINARY_API_KEY": "key",
+                "CLOUDINARY_API_SECRET": "secret",
+                "INSTAGRAM_USER_ID": "ig-user",
+                "INSTAGRAM_ACCESS_TOKEN": "token",
+            }
+
+            def mark_posted(*args, **kwargs):
+                args[4]["status"] = "POSTED"
+                args[4]["ig_media_id"] = "published-id"
+
+            with (
+                patch.dict(os.environ, environment, clear=True),
+                patch("scripts.publish_instagram.GoogleApis") as google_class,
+                patch("scripts.publish_instagram.Cloudinary"),
+                patch("scripts.publish_instagram.Instagram"),
+                patch(
+                    "scripts.publish_instagram.process_post",
+                    side_effect=mark_posted,
+                ) as process_post_mock,
+                patch("scripts.publish_instagram.time.sleep") as sleep,
+            ):
+                google = google_class.return_value
+                google.read_sheet_rows.return_value = (
+                    [
+                        "post_id",
+                        "status",
+                        "caption",
+                        "hashtags",
+                        "ig_media_id",
+                        "last_error",
+                        "cloudinary_public_ids",
+                    ],
+                    [row],
+                )
+
+                publish_pipeline()
+                output_manifest = load_pipeline_manifest()
+
+            sleep.assert_called_once_with(7)
+            self.assertEqual(process_post_mock.call_args.args[4]["caption"], "Live sheet caption")
+            self.assertEqual(process_post_mock.call_args.args[4]["hashtags"], "#live")
+            self.assertTrue(process_post_mock.call_args.kwargs["assets_in_target_folder"])
+            self.assertEqual(output_manifest["posts"][0]["status"], "posted")
+            self.assertEqual(
+                output_manifest["posts"][0]["instagram_media_id"], "published-id"
+            )
+
+    def test_publish_pipeline_retries_posted_asset_cleanup_without_new_posts(self):
+        with tempfile.TemporaryDirectory() as data_dir:
+            with (Path(data_dir) / "manifest.json").open("w", encoding="utf-8") as file:
+                json.dump({"version": 1, "posts": []}, file)
+            row = {
+                "post_id": "123",
+                "status": "POSTED",
+                "caption": "Caption",
+                "hashtags": "",
+                "ig_media_id": "published-id",
+                "last_error": "",
+                "cloudinary_public_ids": json.dumps(["ig-posts/123/image-a"]),
+                "_sheet_row": 2,
+            }
+            environment = {
+                "PIPELINE_DATA_DIR": data_dir,
+                "GOOGLE_SERVICE_ACCOUNT_JSON": "{}",
+                "GOOGLE_SHEET_ID": "sheet-id",
+                "GOOGLE_SHEET_TAB": "Posts",
+                "CLOUDINARY_CLOUD_NAME": "cloud",
+                "CLOUDINARY_API_KEY": "key",
+                "CLOUDINARY_API_SECRET": "secret",
+            }
+            with (
+                patch.dict(os.environ, environment, clear=True),
+                patch("scripts.publish_instagram.GoogleApis") as google_class,
+                patch("scripts.publish_instagram.Cloudinary") as cloudinary_class,
+                patch("scripts.publish_instagram.Instagram") as instagram_class,
+            ):
+                google = google_class.return_value
+                google.read_sheet_rows.return_value = (
+                    [
+                        "post_id",
+                        "status",
+                        "caption",
+                        "hashtags",
+                        "ig_media_id",
+                        "last_error",
+                        "cloudinary_public_ids",
+                    ],
+                    [row],
+                )
+
+                publish_pipeline()
+
+            cloudinary_class.return_value.delete.assert_called_once_with(
+                "ig-posts/123/image-a"
+            )
+            instagram_class.assert_not_called()
 
     def test_poll_without_matching_folder_does_not_require_publish_credentials(self):
         environment = {

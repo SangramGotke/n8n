@@ -21,23 +21,21 @@ concurrency:
   group: instagram-publisher
   cancel-in-progress: false
 
+env:
+  PUBLISH_MODE: ${{ github.event_name == 'schedule' && 'prod' || inputs.mode }}
+  PIPELINE_DATA_DIR: pipeline-data
+
 jobs:
-  publish:
+  prepare:
+    name: Read queue, download, and compress images
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
+      PUBLISH_STAGE: prepare
       GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
       GOOGLE_DRIVE_PARENT_FOLDER_ID: ${{ vars.GOOGLE_DRIVE_PARENT_FOLDER_ID }}
       GOOGLE_SHEET_ID: ${{ vars.GOOGLE_SHEET_ID }}
       GOOGLE_SHEET_TAB: ${{ vars.GOOGLE_SHEET_TAB }}
-      CLOUDINARY_CLOUD_NAME: ${{ vars.CLOUDINARY_CLOUD_NAME }}
-      CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
-      CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
-      INSTAGRAM_USER_ID: ${{ vars.INSTAGRAM_USER_ID }}
-      INSTAGRAM_ACCESS_TOKEN: ${{ secrets.INSTAGRAM_ACCESS_TOKEN }}
-      META_GRAPH_API_VERSION: ${{ vars.META_GRAPH_API_VERSION }}
-      PUBLISH_MODE: ${{ github.event_name == 'schedule' && 'prod' || inputs.mode }}
-
     steps:
       - name: Check out publisher
         uses: actions/checkout@v4
@@ -52,5 +50,107 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r instagram-daily-publisher/requirements.txt
 
-      - name: Process READY Instagram posts
+      - name: Read Sheet and Drive queue; compress each READY post
+        run: python instagram-daily-publisher/scripts/publish_instagram.py
+
+      - name: Pass compressed images and manifest to Cloudinary job
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: prepared-instagram-posts
+          path: pipeline-data/
+          if-no-files-found: error
+          retention-days: 1
+
+  cloudinary:
+    name: Upload compressed images to Cloudinary
+    needs: prepare
+    if: ${{ always() && needs.prepare.result != 'cancelled' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      PUBLISH_STAGE: upload
+      GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+      GOOGLE_SHEET_ID: ${{ vars.GOOGLE_SHEET_ID }}
+      GOOGLE_SHEET_TAB: ${{ vars.GOOGLE_SHEET_TAB }}
+      CLOUDINARY_CLOUD_NAME: ${{ vars.CLOUDINARY_CLOUD_NAME }}
+      CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
+      CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
+    steps:
+      - name: Check out publisher
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: instagram-daily-publisher/requirements.txt
+
+      - name: Install dependencies
+        run: python -m pip install -r instagram-daily-publisher/requirements.txt
+
+      - name: Download prepared images and manifest
+        uses: actions/download-artifact@v4
+        with:
+          name: prepared-instagram-posts
+          path: pipeline-data/
+
+      - name: Upload each compressed image and verify its public URL
+        run: python instagram-daily-publisher/scripts/publish_instagram.py
+
+      - name: Pass Cloudinary results to Instagram job
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cloudinary-instagram-posts
+          path: pipeline-data/
+          if-no-files-found: error
+          retention-days: 1
+
+  instagram:
+    name: Publish confirmed Cloudinary carousels
+    needs: [prepare, cloudinary]
+    if: >-
+      ${{
+        always() &&
+        needs.prepare.result != 'cancelled' &&
+        needs.cloudinary.result != 'cancelled' &&
+        needs.cloudinary.result != 'skipped' &&
+        (github.event_name == 'schedule' || inputs.mode == 'prod')
+      }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      PUBLISH_STAGE: publish
+      GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+      GOOGLE_SHEET_ID: ${{ vars.GOOGLE_SHEET_ID }}
+      GOOGLE_SHEET_TAB: ${{ vars.GOOGLE_SHEET_TAB }}
+      CLOUDINARY_CLOUD_NAME: ${{ vars.CLOUDINARY_CLOUD_NAME }}
+      CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
+      CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
+      INSTAGRAM_USER_ID: ${{ vars.INSTAGRAM_USER_ID }}
+      INSTAGRAM_ACCESS_TOKEN: ${{ secrets.INSTAGRAM_ACCESS_TOKEN }}
+      META_GRAPH_API_VERSION: ${{ vars.META_GRAPH_API_VERSION }}
+    steps:
+      - name: Check out publisher
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: instagram-daily-publisher/requirements.txt
+
+      - name: Install dependencies
+        run: python -m pip install -r instagram-daily-publisher/requirements.txt
+
+      - name: Download uploaded image manifest
+        uses: actions/download-artifact@v4
+        with:
+          name: cloudinary-instagram-posts
+          path: pipeline-data/
+
+      - name: Wait 7 seconds, then publish Instagram carousels
         run: python instagram-daily-publisher/scripts/publish_instagram.py

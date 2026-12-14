@@ -1,10 +1,15 @@
+import io
 import hashlib
 import json
 import os
+import random
 import re
 import sys
 import time
+from pathlib import Path
 from urllib.parse import quote
+
+import requests
 
 
 DRIVE_API = "https://www.googleapis.com/drive/v3"
@@ -26,6 +31,9 @@ REQUIRED_COLUMNS = (
     "cloudinary_public_ids",
 )
 ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
+MAX_IMAGE_DIMENSION = 1440
+MAX_IMAGE_PIXELS = 50_000_000
+JPEG_QUALITY = 85
 
 
 def required_env(name):
@@ -112,6 +120,44 @@ def ensure_success(response, operation):
     raise RuntimeError(f"{operation} failed (HTTP {response.status_code}): {details}")
 
 
+def request_with_retry(send, operation, max_attempts=4):
+    def retry_delay(attempt, response=None):
+        delay = min(2 ** (attempt - 1), 8)
+        if response is not None:
+            retry_after = response.headers.get("Retry-After", "")
+            try:
+                delay = max(delay, min(float(retry_after), 30))
+            except (TypeError, ValueError):
+                pass
+        return delay + random.uniform(0, 0.25)
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            response = send()
+        except requests.RequestException as error:
+            if attempt == max_attempts:
+                raise
+            delay = retry_delay(attempt)
+            print(
+                f"{operation} network error on attempt {attempt}/{max_attempts}; "
+                f"retrying in {delay:.1f}s: {error}",
+                file=sys.stderr,
+            )
+        else:
+            if (
+                response.status_code not in {408, 425, 429}
+                and response.status_code < 500
+            ) or attempt == max_attempts:
+                return response
+            delay = retry_delay(attempt, response)
+            print(
+                f"{operation} returned HTTP {response.status_code} on attempt "
+                f"{attempt}/{max_attempts}; retrying in {delay:.1f}s.",
+                file=sys.stderr,
+            )
+        time.sleep(delay)
+
+
 class GoogleApis:
     def __init__(self, service_account_json, sheet_id, sheet_tab):
         try:
@@ -135,7 +181,10 @@ class GoogleApis:
         self.sheet_tab = sheet_tab
 
     def _json_request(self, method, url, operation, **kwargs):
-        response = self.session.request(method, url, timeout=60, **kwargs)
+        response = request_with_retry(
+            lambda: self.session.request(method, url, timeout=60, **kwargs),
+            operation,
+        )
         ensure_success(response, operation)
         return response.json()
 
@@ -213,8 +262,13 @@ class GoogleApis:
 
     def download_drive_file(self, file_id):
         url = f"{DRIVE_API}/files/{quote(file_id, safe='')}"
-        response = self.session.get(
-            url, params={"alt": "media", "supportsAllDrives": "true"}, timeout=120
+        response = request_with_retry(
+            lambda: self.session.get(
+                url,
+                params={"alt": "media", "supportsAllDrives": "true"},
+                timeout=120,
+            ),
+            f"Download Drive image {file_id}",
         )
         ensure_success(response, f"Download Drive image {file_id}")
         if len(response.content) > 25 * 1024 * 1024:
@@ -244,12 +298,15 @@ class Cloudinary:
             "unique_filename": "false",
         }
         url = f"{CLOUDINARY_API}/{quote(self.cloud_name, safe='')}/image/upload"
-        response = requests.post(
-            url,
-            data=params,
-            files={"file": (filename, content)},
-            auth=(self.api_key, self.api_secret),
-            timeout=(15, 120),
+        response = request_with_retry(
+            lambda: requests.post(
+                url,
+                data=params,
+                files={"file": (filename, content)},
+                auth=(self.api_key, self.api_secret),
+                timeout=(15, 120),
+            ),
+            f"Upload image {filename} to Cloudinary",
         )
         ensure_success(response, f"Upload image {filename} to Cloudinary")
         result = response.json()
@@ -273,7 +330,10 @@ class Cloudinary:
             "signature": self._signature(params),
         }
         url = f"{CLOUDINARY_API}/{quote(self.cloud_name, safe='')}/image/explicit"
-        response = requests.post(url, data=data, timeout=60)
+        response = request_with_retry(
+            lambda: requests.post(url, data=data, timeout=60),
+            f"Move Cloudinary image {public_id} to asset folder",
+        )
         ensure_success(response, f"Move Cloudinary image {public_id} to asset folder")
 
     def delivery_url(self, public_id):
@@ -283,6 +343,29 @@ class Cloudinary:
             f"https://res.cloudinary.com/{cloud_name}/image/upload/"
             f"f_jpg/{escaped_public_id}.jpg"
         )
+
+    def verify_delivery_url(self, public_id):
+        url = self.delivery_url(public_id)
+        response = request_with_retry(
+            lambda: requests.get(url, stream=True, timeout=(15, 60)),
+            f"Verify Cloudinary delivery URL for {public_id}",
+        )
+        try:
+            ensure_success(response, f"Verify Cloudinary delivery URL for {public_id}")
+            content_type = response.headers.get("Content-Type", "").split(";", 1)[0]
+            if content_type.lower() != "image/jpeg":
+                raise RuntimeError(
+                    f"Cloudinary delivery URL for {public_id} returned "
+                    f"Content-Type {content_type!r}, expected 'image/jpeg'."
+                )
+            first_bytes = next(response.iter_content(chunk_size=3), b"")
+            if not first_bytes.startswith(b"\xff\xd8\xff"):
+                raise RuntimeError(
+                    f"Cloudinary delivery URL for {public_id} did not return "
+                    "valid JPEG image data."
+                )
+        finally:
+            response.close()
 
     def delete(self, public_id):
         import requests
@@ -299,7 +382,10 @@ class Cloudinary:
             "signature": self._signature(params),
         }
         url = f"{CLOUDINARY_API}/{quote(self.cloud_name, safe='')}/image/destroy"
-        response = requests.post(url, data=data, timeout=60)
+        response = request_with_retry(
+            lambda: requests.post(url, data=data, timeout=60),
+            f"Delete Cloudinary image {public_id}",
+        )
         ensure_success(response, f"Delete Cloudinary image {public_id}")
         result = response.json().get("result")
         if result not in {"ok", "not found"}:
@@ -318,12 +404,17 @@ class Instagram:
         self.api_root = f"{INSTAGRAM_API}/{quote(api_version, safe='')}"
 
     def _request(self, method, path, operation, data=None, params=None):
-        response = self.session.request(
+        send = lambda: self.session.request(
             method,
             f"{self.api_root}/{path}",
             data=data,
             params=params,
             timeout=60,
+        )
+        response = (
+            request_with_retry(send, operation)
+            if method.upper() == "GET"
+            else send()
         )
         if response.status_code == 401:
             try:
@@ -429,6 +520,60 @@ def validate_images(files, post_id):
             f"found {len(images)}."
         )
     return sorted(images, key=lambda item: item.get("name", "").casefold())
+
+
+def compress_image(content, filename):
+    import warnings
+
+    try:
+        from PIL import Image, ImageOps, UnidentifiedImageError
+    except ImportError as error:
+        raise RuntimeError(
+            "Image compression dependency is missing; install requirements.txt."
+        ) from error
+
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(content)) as source:
+                if source.width * source.height > MAX_IMAGE_PIXELS:
+                    raise ValueError(
+                        f"Image {filename!r} exceeds the 50-megapixel safety limit."
+                    )
+                if getattr(source, "n_frames", 1) != 1:
+                    raise ValueError(f"Animated image {filename!r} is not supported.")
+                image = ImageOps.exif_transpose(source)
+                image.thumbnail(
+                    (MAX_IMAGE_DIMENSION, MAX_IMAGE_DIMENSION),
+                    Image.Resampling.LANCZOS,
+                )
+                if "A" in image.getbands() or "transparency" in image.info:
+                    rgba = image.convert("RGBA")
+                    background = Image.new("RGBA", rgba.size, "white")
+                    background.alpha_composite(rgba)
+                    image = background.convert("RGB")
+                else:
+                    image = image.convert("RGB")
+
+                output = io.BytesIO()
+                save_options = {
+                    "format": "JPEG",
+                    "quality": JPEG_QUALITY,
+                    "optimize": True,
+                    "progressive": True,
+                }
+                icc_profile = source.info.get("icc_profile")
+                if icc_profile:
+                    save_options["icc_profile"] = icc_profile
+                image.save(output, **save_options)
+                return output.getvalue()
+    except (
+        UnidentifiedImageError,
+        OSError,
+        Image.DecompressionBombError,
+        Image.DecompressionBombWarning,
+    ) as error:
+        raise ValueError(f"Could not safely decode Drive image {filename!r}: {error}") from error
 
 
 def build_folder_map(drive_children):
@@ -552,7 +697,15 @@ def stage_post(google, cloudinary, headers, row, drive_files):
     )
 
 
-def process_post(google, cloudinary, instagram, headers, row, drive_files):
+def process_post(
+    google,
+    cloudinary,
+    instagram,
+    headers,
+    row,
+    drive_files,
+    assets_in_target_folder=False,
+):
     post_id = row["post_id"]
     public_ids = parse_public_ids(row.get("cloudinary_public_ids", ""))
 
@@ -571,8 +724,9 @@ def process_post(google, cloudinary, instagram, headers, row, drive_files):
             last_error="",
         )
 
-        for public_id in public_ids:
-            cloudinary.move_to_asset_folder(public_id, asset_folder)
+        if not assets_in_target_folder:
+            for public_id in public_ids:
+                cloudinary.move_to_asset_folder(public_id, asset_folder)
 
         image_urls = []
         for index, image in enumerate(images):
@@ -644,10 +798,319 @@ def process_post(google, cloudinary, instagram, headers, row, drive_files):
     print(f"Published post {post_id} as Instagram media {instagram_media_id}.")
 
 
-def main(mode=None):
+def pipeline_data_dir():
+    return Path(os.environ.get("PIPELINE_DATA_DIR", "pipeline-data"))
+
+
+def save_pipeline_manifest(manifest):
+    data_dir = pipeline_data_dir()
+    data_dir.mkdir(parents=True, exist_ok=True)
+    with (data_dir / "manifest.json").open("w", encoding="utf-8") as output:
+        json.dump(manifest, output, indent=2)
+
+
+def load_pipeline_manifest():
+    manifest_path = pipeline_data_dir() / "manifest.json"
+    with manifest_path.open(encoding="utf-8") as source:
+        manifest = json.load(source)
+    if manifest.get("version") != 1 or not isinstance(manifest.get("posts"), list):
+        raise ValueError(f"Invalid publishing manifest at {manifest_path}.")
+    return manifest
+
+
+def google_from_environment():
+    return GoogleApis(
+        required_env("GOOGLE_SERVICE_ACCOUNT_JSON"),
+        required_env("GOOGLE_SHEET_ID"),
+        required_env("GOOGLE_SHEET_TAB"),
+    )
+
+
+def record_row_error(google, headers, row, error):
+    message = f"{type(error).__name__}: {error}"[:1000]
+    google.update_row(headers, row["_sheet_row"], {"last_error": message})
+    row["last_error"] = message
+    return message
+
+
+def prepare_pipeline():
+    manifest = {"version": 1, "posts": []}
+    save_pipeline_manifest(manifest)
+    google = google_from_environment()
+    headers, rows = google.read_sheet_rows()
+    ready_rows = [row for row in rows if row["status"].upper() == "READY"]
+    ready_ids = ", ".join(row["post_id"] for row in ready_rows) or "(none)"
+    print(f"READY post IDs read from Sheet: {ready_ids}")
+
+    drive_parent_id = required_env("GOOGLE_DRIVE_PARENT_FOLDER_ID")
+    folders = build_folder_map(google.list_children(drive_parent_id))
+    failures = []
+
+    for row in ready_rows:
+        post_id = row["post_id"]
+        try:
+            validate_post_id(post_id)
+        except ValueError as error:
+            set_status(
+                google,
+                headers,
+                row,
+                "NEEDS_REVIEW",
+                last_error=str(error)[:1000],
+            )
+            failures.append(post_id)
+            manifest["posts"].append(
+                {"post_id": post_id, "status": "invalid", "error": str(error)}
+            )
+            continue
+
+        folder = folders.get(post_id)
+        if not folder:
+            message = (
+                f"READY post {post_id} has no matching Drive subfolder under "
+                "the configured Drive parent folder."
+            )
+            record_row_error(google, headers, row, ValueError(message))
+            print(f"Skipping {message}", file=sys.stderr)
+            manifest["posts"].append(
+                {"post_id": post_id, "status": "skipped", "error": message}
+            )
+            continue
+
+        post = {
+            "post_id": post_id,
+            "status": "preparing",
+            "images": [],
+            "error": "",
+        }
+        try:
+            drive_files = google.list_children(folder["id"])
+            images = validate_images(drive_files, post_id)
+            build_caption(row["caption"], row["hashtags"])
+            for index, image in enumerate(images):
+                source_bytes = google.download_drive_file(image["id"])
+                compressed = compress_image(source_bytes, image["name"])
+                relative_path = (
+                    Path("images")
+                    / f"post-{post_id}"
+                    / f"image-{index + 1:02}.jpg"
+                )
+                output_path = pipeline_data_dir() / relative_path
+                output_path.parent.mkdir(parents=True, exist_ok=True)
+                output_path.write_bytes(compressed)
+                post["images"].append(
+                    {
+                        "id": image["id"],
+                        "name": image["name"],
+                        "mimeType": image["mimeType"],
+                        "artifact_path": relative_path.as_posix(),
+                        "source_bytes": len(source_bytes),
+                        "compressed_bytes": len(compressed),
+                    }
+                )
+
+            post["status"] = "prepared"
+            source_size = sum(image["source_bytes"] for image in post["images"])
+            compressed_size = sum(
+                image["compressed_bytes"] for image in post["images"]
+            )
+            reduction = (
+                100 * (source_size - compressed_size) / source_size
+                if source_size
+                else 0
+            )
+            print(
+                f"Prepared post {post_id}: {len(images)} images, "
+                f"{source_size} -> {compressed_size} bytes "
+                f"({reduction:.1f}% reduction), JPEG max 1440 px, quality 85."
+            )
+        except Exception as error:
+            post["status"] = "prepare_failed"
+            post["error"] = record_row_error(google, headers, row, error)
+            failures.append(post_id)
+            print(f"Failed to prepare post {post_id}: {error}", file=sys.stderr)
+        manifest["posts"].append(post)
+
+    save_pipeline_manifest(manifest)
+    if failures:
+        raise RuntimeError(
+            "Preparation failed for READY post(s): " + ", ".join(failures)
+        )
+
+
+def upload_pipeline():
+    manifest = load_pipeline_manifest()
+    posts = [post for post in manifest["posts"] if post["status"] == "prepared"]
+    if not posts:
+        print("No prepared READY posts to upload to Cloudinary.")
+        return
+
+    google = google_from_environment()
+    headers, rows = google.read_sheet_rows()
+    rows_by_id = {row["post_id"]: row for row in rows}
+    cloudinary = Cloudinary(
+        required_env("CLOUDINARY_CLOUD_NAME"),
+        required_env("CLOUDINARY_API_KEY"),
+        required_env("CLOUDINARY_API_SECRET"),
+    )
+    failures = []
+
+    for post in posts:
+        post_id = post["post_id"]
+        row = rows_by_id.get(post_id)
+        if row is None or row["status"].upper() != "READY":
+            post["status"] = "skipped"
+            post["error"] = (
+                "Sheet row is missing or is no longer READY; skipping upload."
+            )
+            print(f"Skipping Cloudinary upload for post {post_id}: {post['error']}")
+            continue
+
+        try:
+            images = validate_images(post["images"], post_id)
+            public_ids, expected_ids = staged_public_ids(row, images)
+            asset_folder = asset_folder_for(row)
+            for index, image in enumerate(images):
+                image_path = pipeline_data_dir() / image["artifact_path"]
+                returned_public_id = cloudinary.upload(
+                    image_path.read_bytes(),
+                    Path(image["name"]).stem + ".jpg",
+                    expected_ids[index],
+                    asset_folder,
+                )
+                if index < len(public_ids):
+                    public_ids[index] = returned_public_id
+                else:
+                    public_ids.append(returned_public_id)
+                google.update_row(
+                    headers,
+                    row["_sheet_row"],
+                    {
+                        "cloudinary_public_ids": json.dumps(public_ids),
+                        "last_error": "",
+                    },
+                )
+                row["cloudinary_public_ids"] = json.dumps(public_ids)
+                row["last_error"] = ""
+                if returned_public_id != expected_ids[index]:
+                    raise RuntimeError(
+                        "Cloudinary returned an unexpected public ID; the ID was "
+                        "saved to the Sheet for safe recovery."
+                    )
+                cloudinary.verify_delivery_url(returned_public_id)
+
+            post["status"] = "uploaded"
+            post["public_ids"] = public_ids
+            print(
+                f"Uploaded and verified {len(public_ids)} compressed Cloudinary "
+                f"images for post {post_id}."
+            )
+        except Exception as error:
+            post["status"] = "upload_failed"
+            post["error"] = f"{type(error).__name__}: {error}"[:1000]
+            failures.append(post_id)
+            try:
+                record_row_error(google, headers, row, error)
+            except Exception as sheet_error:
+                post["error"] += (
+                    f"; failed to record error in Google Sheets: {sheet_error}"
+                )
+            print(f"Failed to upload post {post_id}: {error}", file=sys.stderr)
+
+    save_pipeline_manifest(manifest)
+    if failures:
+        raise RuntimeError("Cloudinary upload failed for post(s): " + ", ".join(failures))
+
+
+def publish_pipeline():
+    manifest = load_pipeline_manifest()
+    posts = [post for post in manifest["posts"] if post["status"] == "uploaded"]
+    google = google_from_environment()
+    headers, rows = google.read_sheet_rows()
+    rows_by_id = {row["post_id"]: row for row in rows}
+    cloudinary = Cloudinary(
+        required_env("CLOUDINARY_CLOUD_NAME"),
+        required_env("CLOUDINARY_API_KEY"),
+        required_env("CLOUDINARY_API_SECRET"),
+    )
+    failures = []
+
+    try:
+        cleanup_posted_rows(google, cloudinary, headers, rows)
+    except Exception as error:
+        failures.append(f"previous cleanup: {error}")
+        print(f"Failed to clean up previously posted assets: {error}", file=sys.stderr)
+
+    if not posts:
+        print("No fully uploaded READY posts to publish.")
+        save_pipeline_manifest(manifest)
+        if failures:
+            raise RuntimeError("Publishing pipeline errors: " + "; ".join(failures))
+        return
+
+    instagram = Instagram(
+        required_env("INSTAGRAM_USER_ID"),
+        required_env("INSTAGRAM_ACCESS_TOKEN"),
+        meta_graph_api_version(),
+    )
+    print("Waiting 7 seconds between Cloudinary upload and Instagram publishing.")
+    time.sleep(7)
+    for post in posts:
+        post_id = post["post_id"]
+        row = rows_by_id.get(post_id)
+        if row is None or row["status"].upper() != "READY":
+            post["status"] = "skipped"
+            post["error"] = (
+                "Sheet row is missing or is no longer READY; skipping Instagram."
+            )
+            print(f"Skipping Instagram publish for post {post_id}: {post['error']}")
+            continue
+
+        try:
+            process_post(
+                google,
+                cloudinary,
+                instagram,
+                headers,
+                row,
+                post["images"],
+                assets_in_target_folder=True,
+            )
+            post["status"] = "posted"
+            post["instagram_media_id"] = row["ig_media_id"]
+        except Exception as error:
+            post["status"] = (
+                "posted_cleanup_failed"
+                if row["status"].upper() == "POSTED"
+                else "publish_failed"
+            )
+            post["error"] = f"{type(error).__name__}: {error}"[:1000]
+            failures.append(f"{post_id}: {post['error']}")
+            print(f"Failed to publish post {post_id}: {error}", file=sys.stderr)
+
+    save_pipeline_manifest(manifest)
+    if failures:
+        raise RuntimeError("Publishing pipeline errors: " + "; ".join(failures))
+
+
+def main(mode=None, stage=None):
     mode = (mode or os.environ.get("PUBLISH_MODE", "")).strip().lower()
     if mode not in {"dev", "prod"}:
         raise ValueError("PUBLISH_MODE must be either 'dev' or 'prod'.")
+
+    stage = (stage or os.environ.get("PUBLISH_STAGE", "all")).strip().lower()
+    pipeline_stages = {
+        "prepare": prepare_pipeline,
+        "upload": upload_pipeline,
+        "publish": publish_pipeline,
+    }
+    if stage in pipeline_stages:
+        if stage == "publish" and mode != "prod":
+            raise ValueError("The publish stage only runs in prod mode.")
+        pipeline_stages[stage]()
+        return
+    if stage != "all":
+        raise ValueError("PUBLISH_STAGE must be prepare, upload, publish, or all.")
 
     service_account_json = required_env("GOOGLE_SERVICE_ACCOUNT_JSON")
     drive_parent_id = required_env("GOOGLE_DRIVE_PARENT_FOLDER_ID")

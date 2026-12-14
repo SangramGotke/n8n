@@ -1,21 +1,54 @@
 # GitHub Actions Instagram carousel publisher
 
-GitHub Actions polls every 10 minutes in `prod` mode. It proceeds only when a
-`READY` Sheet row has a matching Drive post folder; otherwise it exits without
-initializing Cloudinary or Instagram. Manual runs offer two modes:
+The workflow has two triggers: manual **Run workflow** (`workflow_dispatch`,
+defaulting to `prod`) and a scheduled `prod` run every 10 minutes
+(`*/10 * * * *`, UTC). GitHub schedules are best-effort and may be delayed or
+dropped. Each invocation reads the current Sheet queue; it does not rely on a
+cached queue from a prior run. Manual runs offer two modes:
 
 - **dev** downloads and stages every READY post with a matching Drive folder.
   It saves each returned Cloudinary `public_id` in the Sheet, leaves the posts
   `READY`, and does not call Instagram or delete assets.
-- **prod** checks every READY row with a matching Drive folder, reuses saved
-  Cloudinary assets, uploads missing images, and publishes each carousel.
-  After Instagram confirms a post, its row is marked `POSTED` with the media ID;
-  assets are then deleted.
+- **prod** checks every READY row with a matching Drive folder, uploads the
+  compressed images using stable Cloudinary public IDs (overwriting any earlier
+  staged originals), and publishes each carousel. After Instagram confirms a
+  post, its row is marked `POSTED` with the media ID; assets are then deleted.
 
-An eligible post has Sheet status `READY`, a numeric `post_id`, and a matching
-Drive subfolder. If publishing fails or is uncertain, that row becomes
-`NEEDS_REVIEW`, and the workflow continues with other eligible rows before
-reporting the failures.
+## Queue checks and publishing jobs
+
+Every run reads `Posts!A:Z` and checks each row's `status` without
+case-sensitivity. Only `READY` rows are candidates. Each candidate must have a
+unique numeric `post_id`, a matching direct child Drive folder named
+`<post_id> - <Topic>`, 2-10 supported image files, and a valid caption and
+hashtag list. Images are ordered by filename, case-insensitively. A missing
+matching folder is logged and written to `last_error`; invalid IDs are marked
+`NEEDS_REVIEW`. Non-READY rows are ignored.
+
+Production is split into dependent GitHub Actions jobs:
+
+1. **Prepare:** read the queue and Drive folders, download each eligible image,
+   apply EXIF orientation, preserve aspect ratio, resize to at most 1440 pixels
+   on the longest edge, and encode as optimized progressive JPEG at quality 85.
+   Transparent pixels are composited onto white. A manifest and the compressed
+   files are passed to the next job as a one-day Actions artifact.
+2. **Cloudinary:** upload each compressed image serially into the post's
+   Cloudinary Dynamic Folder, saving each stable public ID to the Sheet as soon
+   as Cloudinary confirms it. Verify the generated public HTTPS JPEG URL returns
+   JPEG data before allowing publication. The Sheet stores public IDs, not
+   image URLs; delivery URLs are generated from those IDs.
+3. **Instagram (prod only):** wait 7 seconds after the upload job, reread the
+   current Sheet row, use its caption and hashtags, create and poll the carousel
+   containers, then publish. Only a confirmed Instagram media ID causes the row
+   to become `POSTED`. Dev ends after Cloudinary and keeps rows `READY`.
+
+Google and idempotent Cloudinary operations retry transient network, HTTP 408,
+425, 429, and 5xx failures up to four attempts with exponential backoff and
+jitter. Instagram container-status reads are retried. Instagram create and
+publish POSTs are not automatically replayed when their outcome may be
+uncertain, to avoid duplicate publishing. A failed or uncertain publish is
+recorded as `NEEDS_REVIEW`; check Instagram before manually returning that row
+to `READY`. A public-URL preflight catches common Cloudinary delivery problems,
+but cannot guarantee that Instagram's own fetch will succeed.
 
 ## Drive and Sheet setup
 
@@ -37,9 +70,9 @@ reporting the failures.
    changes the row to `PROCESSING`, then `POSTED` or `NEEDS_REVIEW`.
 
 The Sheet's `cloudinary_public_ids` field is maintained by the action. It stores
-a JSON array of Cloudinary public IDs in Drive image order. Do not edit it. Dev
-mode writes each returned ID immediately, so interrupted staging resumes from
-the saved assets. Prod also writes IDs for any assets it must upload itself.
+a JSON array of Cloudinary public IDs in Drive image order. Do not edit it. IDs
+are saved after each confirmed upload, so retries safely overwrite the same
+stable IDs rather than creating duplicate assets.
 
 ## Cloudinary folder layout
 
@@ -50,9 +83,8 @@ unique. One stable folder is reused for that post across dev, prod, and retries.
 
 The upload sets Cloudinary's `asset_folder` separately from the asset's
 `public_id`. The `public_id` stays stable for Instagram delivery and for the
-Sheet reference; moving a Dynamic Folder asset does not change its delivery URL.
-Existing Cloudinary IDs tracked in the Sheet are moved into the computed folder
-before reuse. Untracked assets already at Cloudinary Home are left untouched.
+Sheet reference. Uploading an already-staged public ID overwrites its optimized
+image content and sets the intended Dynamic Folder directly.
 
 ## GitHub configuration
 
@@ -90,12 +122,12 @@ Instagram publishing permissions. If overriding the default API version, use a
 currently supported version.
 
 Use **Actions → Publish Instagram carousel → Run workflow** and choose `prod`
-to publish every eligible `READY` row; this is also the manual default. Choose
-`dev` only to stage assets without publishing. The scheduled action runs in
-`prod` automatically on the 10-minute UTC cron schedule (`*/10 * * * *`) and
-checks the Sheet status and matching Drive folders on each run. GitHub may still
-delay or drop scheduled starts, so exact start times are not guaranteed. The
-repository must be on the default branch for the schedule to run.
+to publish eligible `READY` rows; this is also the manual default. Choose `dev`
+only to stage compressed assets without publishing. The scheduled action runs
+in `prod` on the 10-minute UTC cron schedule and rereads the Sheet and Drive
+folders each run. GitHub may still delay or drop scheduled starts, so exact
+start times are not guaranteed. The workflow file must be on the default branch
+for the schedule to run.
 
 ## Publishing, failures, and recovery
 
