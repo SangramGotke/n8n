@@ -265,11 +265,11 @@ class Cloudinary:
             "public_id": public_id,
             "type": "upload",
             "asset_folder": asset_folder,
+            "timestamp": str(int(time.time())),
         }
         data = {
             **params,
             "api_key": self.api_key,
-            "timestamp": str(int(time.time())),
             "signature": self._signature(params),
         }
         url = f"{CLOUDINARY_API}/{quote(self.cloud_name, safe='')}/image/explicit"

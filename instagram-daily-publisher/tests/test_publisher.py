@@ -140,7 +140,10 @@ class PublisherHelpersTests(unittest.TestCase):
 
     def test_cloudinary_move_uses_explicit_with_signed_asset_folder(self):
         response = Mock(ok=True)
-        with patch("requests.post", return_value=response) as post:
+        with (
+            patch("requests.post", return_value=response) as post,
+            patch("scripts.publish_instagram.time.time", return_value=1234567890),
+        ):
             cloudinary = Cloudinary("cloud", "key", "secret")
             cloudinary.move_to_asset_folder(
                 "ig-posts/123/image-id",
@@ -156,6 +159,7 @@ class PublisherHelpersTests(unittest.TestCase):
         self.assertEqual(kwargs["data"]["type"], "upload")
         self.assertEqual(kwargs["data"]["asset_folder"], "instagram/123 - Caption")
         self.assertEqual(kwargs["data"]["api_key"], "key")
+        self.assertEqual(kwargs["data"]["timestamp"], "1234567890")
         self.assertEqual(
             kwargs["data"]["signature"],
             cloudinary._signature(
@@ -163,6 +167,7 @@ class PublisherHelpersTests(unittest.TestCase):
                     "public_id": "ig-posts/123/image-id",
                     "type": "upload",
                     "asset_folder": "instagram/123 - Caption",
+                    "timestamp": "1234567890",
                 }
             ),
         )
