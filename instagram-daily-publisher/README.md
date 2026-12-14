@@ -50,6 +50,30 @@ recorded as `NEEDS_REVIEW`; check Instagram before manually returning that row
 to `READY`. A public-URL preflight catches common Cloudinary delivery problems,
 but cannot guarantee that Instagram's own fetch will succeed.
 
+## Job diagnostics and run reports
+
+Each Prepare, Cloudinary, and Instagram job prints timestamped
+`[job-diagnostics]` JSON events to its Actions log as it runs. Events include the
+queue and matching Drive folders, ordered image inputs and byte sizes,
+compressed artifact paths, Cloudinary IDs and URL checks, Instagram container
+states and media IDs, Sheet status changes, cleanup results, and per-post
+failures. The workflow summary shows each job's result and where to find its
+full report.
+
+The jobs pass `prepare.json` and `upload.json` with the existing pipeline
+artifacts; the Instagram job publishes its own report and final manifest as
+`instagram-publish-report`. These diagnostic artifacts are retained for one
+day. Reports include required-setting presence, stage outputs, and partial
+progress even when a post or job fails. If a job fails before the publisher
+starts, its summary says no application report was created; use the failed
+setup/action step in that job's log.
+
+No new GitHub configuration is needed. Credentials are never printed;
+resource IDs in job configuration are masked, and captions/hashtags and image
+contents are excluded. Post IDs, Drive file names/IDs, Cloudinary public IDs,
+Instagram container/media IDs, and image sizes are included to identify the
+last successful operation.
+
 ## Drive and Sheet setup
 
 1. Enable the Google Drive API and Google Sheets API in a Google Cloud project.

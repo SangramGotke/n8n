@@ -6,6 +6,7 @@ import random
 import re
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
 
@@ -34,6 +35,256 @@ ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
 MAX_IMAGE_DIMENSION = 1440
 MAX_IMAGE_PIXELS = 50_000_000
 JPEG_QUALITY = 85
+
+
+SECRET_ENVIRONMENT_VARIABLES = (
+    "GOOGLE_SERVICE_ACCOUNT_JSON",
+    "CLOUDINARY_API_KEY",
+    "CLOUDINARY_API_SECRET",
+    "INSTAGRAM_ACCESS_TOKEN",
+)
+REQUIRED_ENVIRONMENT_VARIABLES = {
+    "prepare": (
+        "GOOGLE_SERVICE_ACCOUNT_JSON",
+        "GOOGLE_DRIVE_PARENT_FOLDER_ID",
+        "GOOGLE_SHEET_ID",
+        "GOOGLE_SHEET_TAB",
+    ),
+    "upload": (
+        "GOOGLE_SERVICE_ACCOUNT_JSON",
+        "GOOGLE_SHEET_ID",
+        "GOOGLE_SHEET_TAB",
+        "CLOUDINARY_CLOUD_NAME",
+        "CLOUDINARY_API_KEY",
+        "CLOUDINARY_API_SECRET",
+    ),
+    "publish": (
+        "GOOGLE_SERVICE_ACCOUNT_JSON",
+        "GOOGLE_SHEET_ID",
+        "GOOGLE_SHEET_TAB",
+        "CLOUDINARY_CLOUD_NAME",
+        "CLOUDINARY_API_KEY",
+        "CLOUDINARY_API_SECRET",
+        "INSTAGRAM_USER_ID",
+        "INSTAGRAM_ACCESS_TOKEN",
+    ),
+}
+
+
+def redact_diagnostic_text(value):
+    text = str(value)
+    for name in SECRET_ENVIRONMENT_VARIABLES:
+        secret = os.environ.get(name, "")
+        if secret:
+            text = text.replace(secret, "[REDACTED]")
+    try:
+        service_account = json.loads(
+            os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "{}")
+        )
+    except json.JSONDecodeError:
+        service_account = {}
+    private_key = (
+        service_account.get("private_key", "")
+        if isinstance(service_account, dict)
+        else ""
+    )
+    if private_key:
+        text = text.replace(private_key, "[REDACTED]")
+    text = re.sub(
+        r"(?i)(Bearer\s+)[A-Za-z0-9._~+/-]+",
+        r"\1[REDACTED]",
+        text,
+    )
+    text = re.sub(
+        r"(?i)([?&](?:access_token|oauth_token|api_key|api_secret|signature)=)[^&\s]+",
+        r"\1[REDACTED]",
+        text,
+    )
+    text = re.sub(
+        r'(?i)("(?:access_token|oauth_token|api_key|api_secret|signature|token|private_key)"\s*:\s*")[^"]*(")',
+        r"\1[REDACTED]\2",
+        text,
+    )
+    return text
+
+
+def sanitize_diagnostic_value(value, key=""):
+    key_text = str(key).lower()
+    if key_text in {
+        "caption",
+        "hashtags",
+        "authorization",
+        "private_key",
+        "asset_folder",
+    } or any(
+        sensitive in key_text
+        for sensitive in (
+            "access_token",
+            "api_key",
+            "api_secret",
+            "credential",
+        )
+    ):
+        return "[REDACTED]"
+    if isinstance(value, dict):
+        return {
+            str(item_key): sanitize_diagnostic_value(item_value, item_key)
+            for item_key, item_value in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [sanitize_diagnostic_value(item) for item in value]
+    if isinstance(value, str):
+        return redact_diagnostic_text(value)
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return redact_diagnostic_text(value)
+
+
+def markdown_inline(value):
+    return json.dumps(str(value), ensure_ascii=True).replace("`", "\\u0060")
+
+
+def masked_identifier(value):
+    if not value:
+        return ""
+    if len(value) <= 8:
+        return "[configured]"
+    return f"{value[:4]}...{value[-4:]}"
+
+
+class JobDiagnostics:
+    def __init__(self, stage, mode):
+        self.stage = stage
+        self.report_path = (
+            pipeline_data_dir() / "reports" / f"{stage}.json"
+        )
+        self.report = {
+            "schema_version": 1,
+            "stage": stage,
+            "status": "running",
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "finished_at": None,
+            "workflow": {
+                "event": os.environ.get("GITHUB_EVENT_NAME", ""),
+                "run_id": os.environ.get("GITHUB_RUN_ID", ""),
+                "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+            },
+            "inputs": {
+                "mode": mode,
+                "settings": {
+                    "PUBLISH_MODE": mode,
+                    "PUBLISH_STAGE": stage,
+                    "GOOGLE_DRIVE_PARENT_FOLDER_ID": masked_identifier(
+                        os.environ.get("GOOGLE_DRIVE_PARENT_FOLDER_ID", "")
+                    ),
+                    "GOOGLE_SHEET_ID": masked_identifier(
+                        os.environ.get("GOOGLE_SHEET_ID", "")
+                    ),
+                    "GOOGLE_SHEET_TAB": os.environ.get("GOOGLE_SHEET_TAB", ""),
+                    "CLOUDINARY_CLOUD_NAME": os.environ.get(
+                        "CLOUDINARY_CLOUD_NAME", ""
+                    ),
+                    "INSTAGRAM_USER_ID": masked_identifier(
+                        os.environ.get("INSTAGRAM_USER_ID", "")
+                    ),
+                    "META_GRAPH_API_VERSION": meta_graph_api_version(),
+                },
+                "required_configuration": {
+                    name: (
+                        "configured"
+                        if os.environ.get(name, "").strip()
+                        else "missing"
+                    )
+                    for name in REQUIRED_ENVIRONMENT_VARIABLES[stage]
+                },
+            },
+            "outputs": {},
+            "events": [],
+            "error": None,
+        }
+        self.record("job_started")
+
+    def _persist(self):
+        self.report_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary_path = self.report_path.with_suffix(".json.tmp")
+        with temporary_path.open("w", encoding="utf-8") as output:
+            json.dump(self.report, output, indent=2)
+        temporary_path.replace(self.report_path)
+
+    def record(self, event, **details):
+        entry = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "event": event,
+            **sanitize_diagnostic_value(details),
+        }
+        self.report["events"].append(entry)
+        self._persist()
+        print(
+            "[job-diagnostics] "
+            + json.dumps(
+                {"stage": self.stage, **entry},
+                ensure_ascii=True,
+                sort_keys=True,
+            ),
+            flush=True,
+        )
+
+    def set_outputs(self, **outputs):
+        self.report["outputs"] = sanitize_diagnostic_value(outputs)
+        self.record("job_outputs", **self.report["outputs"])
+
+    def finish(self, status, error=None):
+        self.report["status"] = status
+        self.report["finished_at"] = datetime.now(timezone.utc).isoformat()
+        if error is not None:
+            self.report["error"] = {
+                "type": type(error).__name__,
+                "message": redact_diagnostic_text(error),
+            }
+        self.record("job_finished", status=status, error=self.report["error"])
+        summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary_path:
+            self._write_summary(Path(summary_path))
+
+    def _write_summary(self, summary_path):
+        settings = self.report["inputs"]["settings"]
+        required = self.report["inputs"]["required_configuration"]
+        configured = ", ".join(
+            f"`{name}` {status}" for name, status in required.items()
+        )
+        lines = [
+            f"## {self.stage.title()} job diagnostics",
+            "",
+            f"- Result: **{self.report['status']}**",
+            f"- Mode: {markdown_inline(self.report['inputs']['mode'])}",
+            f"- Event: {markdown_inline(self.report['workflow']['event'] or 'local')}",
+            f"- Configuration: mode {markdown_inline(settings['PUBLISH_MODE'])}, "
+            f"stage {markdown_inline(settings['PUBLISH_STAGE'])}, sheet tab "
+            f"{markdown_inline(settings['GOOGLE_SHEET_TAB'] or 'unset')}, "
+            f"Cloudinary cloud "
+            f"{markdown_inline(settings['CLOUDINARY_CLOUD_NAME'] or 'unset')}, "
+            f"Meta API {markdown_inline(settings['META_GRAPH_API_VERSION'])}",
+            f"- Required settings: {configured}",
+            f"- Report artifact path: `reports/{self.stage}.json`",
+            f"- Events recorded: {len(self.report['events'])}",
+        ]
+        if self.report["outputs"]:
+            lines.append(
+                "- Outputs: "
+                + markdown_inline(
+                    json.dumps(self.report["outputs"], sort_keys=True)
+                )
+            )
+        if self.report["error"]:
+            lines.append(
+                "- Failure: "
+                + markdown_inline(
+                    f"{self.report['error']['type']}: "
+                    f"{self.report['error']['message']}"
+                )
+            )
+        with summary_path.open("a", encoding="utf-8") as summary:
+            summary.write("\n".join(lines) + "\n\n")
 
 
 def required_env(name):
@@ -140,7 +391,7 @@ def request_with_retry(send, operation, max_attempts=4):
             delay = retry_delay(attempt)
             print(
                 f"{operation} network error on attempt {attempt}/{max_attempts}; "
-                f"retrying in {delay:.1f}s: {error}",
+                f"retrying in {delay:.1f}s: {redact_diagnostic_text(error)}",
                 file=sys.stderr,
             )
         else:
@@ -309,6 +560,7 @@ class Cloudinary:
             f"Upload image {filename} to Cloudinary",
         )
         ensure_success(response, f"Upload image {filename} to Cloudinary")
+        self.last_upload_http_status = response.status_code
         result = response.json()
         returned_public_id = result.get("public_id")
         if not returned_public_id:
@@ -364,6 +616,12 @@ class Cloudinary:
                     f"Cloudinary delivery URL for {public_id} did not return "
                     "valid JPEG image data."
                 )
+            return {
+                "http_status": response.status_code,
+                "content_type": content_type,
+                "content_length": response.headers.get("Content-Length", ""),
+                "jpeg_signature_bytes_read": len(first_bytes),
+            }
         finally:
             response.close()
 
@@ -402,6 +660,7 @@ class Instagram:
         self.session.headers.update({"Authorization": f"Bearer {access_token}"})
         self.user_id = quote(user_id, safe="")
         self.api_root = f"{INSTAGRAM_API}/{quote(api_version, safe='')}"
+        self.diagnostics = None
 
     def _request(self, method, path, operation, data=None, params=None):
         send = lambda: self.session.request(
@@ -456,6 +715,13 @@ class Instagram:
                 params={"fields": "status_code,status"},
             )
             status = result.get("status_code")
+            if self.diagnostics:
+                self.diagnostics.record(
+                    "instagram_container_status",
+                    container_id=container_id,
+                    status_code=status,
+                    status_detail=result.get("status", ""),
+                )
             if status == "FINISHED":
                 return
             if status in {"ERROR", "EXPIRED"}:
@@ -603,18 +869,38 @@ def set_status(google, headers, row, status, **updates):
     row.update({"status": status, **updates})
 
 
-def cleanup_posted_rows(google, cloudinary, headers, rows):
+def cleanup_posted_rows(google, cloudinary, headers, rows, diagnostics=None):
     for row in rows:
         if row["status"].upper() != "POSTED":
             continue
         public_ids = parse_public_ids(row["cloudinary_public_ids"])
         if not public_ids:
             continue
+        if diagnostics:
+            diagnostics.record(
+                "posted_asset_cleanup_started",
+                post_id=row["post_id"],
+                public_ids=public_ids,
+            )
         try:
             for public_id in public_ids:
                 cloudinary.delete(public_id)
+                if diagnostics:
+                    diagnostics.record(
+                        "posted_asset_deleted",
+                        post_id=row["post_id"],
+                        public_id=public_id,
+                    )
         except Exception as error:
-            message = f"Cloudinary cleanup failed: {error}"[:1000]
+            message = redact_diagnostic_text(
+                f"Cloudinary cleanup failed: {error}"
+            )[:1000]
+            if diagnostics:
+                diagnostics.record(
+                    "posted_asset_cleanup_failed",
+                    post_id=row["post_id"],
+                    error=f"{type(error).__name__}: {error}",
+                )
             google.update_row(
                 headers, row["_sheet_row"], {"last_error": message}
             )
@@ -630,6 +916,13 @@ def cleanup_posted_rows(google, cloudinary, headers, rows):
         row["cloudinary_public_ids"] = ""
         row["last_error"] = ""
         print(f"Finished Cloudinary cleanup for previously published post {row['post_id']}.")
+        if diagnostics:
+            diagnostics.record(
+                "posted_asset_cleanup_completed",
+                post_id=row["post_id"],
+                deleted_asset_count=len(public_ids),
+                sheet_public_ids_cleared=True,
+            )
 
 
 def staged_public_ids(row, images):
@@ -705,6 +998,7 @@ def process_post(
     row,
     drive_files,
     assets_in_target_folder=False,
+    diagnostics=None,
 ):
     post_id = row["post_id"]
     public_ids = parse_public_ids(row.get("cloudinary_public_ids", ""))
@@ -715,6 +1009,17 @@ def process_post(
         caption = build_caption(row["caption"], row["hashtags"])
         asset_folder = asset_folder_for(row)
         public_ids, expected_ids = staged_public_ids(row, images)
+        if diagnostics:
+            diagnostics.record(
+                "instagram_publish_started",
+                post_id=post_id,
+                sheet_row=row["_sheet_row"],
+                image_count=len(images),
+                public_ids=public_ids,
+                caption_characters=len(caption),
+                hashtag_count=len(re.findall(r"(?<!\w)#[^\s#]+", caption)),
+                assets_in_target_folder=assets_in_target_folder,
+            )
         set_status(
             google,
             headers,
@@ -723,6 +1028,12 @@ def process_post(
             ig_media_id="",
             last_error="",
         )
+        if diagnostics:
+            diagnostics.record(
+                "sheet_status_updated",
+                post_id=post_id,
+                status="PROCESSING",
+            )
 
         if not assets_in_target_folder:
             for public_id in public_ids:
@@ -753,16 +1064,59 @@ def process_post(
             image_urls.append(image_url)
 
         children = []
-        for image_url in image_urls:
+        for index, image_url in enumerate(image_urls):
+            if diagnostics:
+                diagnostics.record(
+                    "instagram_child_create_started",
+                    post_id=post_id,
+                    image_index=index + 1,
+                    drive_file_id=images[index]["id"],
+                    public_id=public_ids[index],
+                )
             child_id = instagram.create_carousel_item(image_url)
+            if diagnostics:
+                diagnostics.record(
+                    "instagram_child_container_created",
+                    post_id=post_id,
+                    image_index=index + 1,
+                    container_id=child_id,
+                )
             instagram.wait_until_ready(child_id)
             children.append(child_id)
+            if diagnostics:
+                diagnostics.record(
+                    "instagram_child_container_ready",
+                    post_id=post_id,
+                    image_index=index + 1,
+                    container_id=child_id,
+                )
 
         carousel_id = instagram.create_carousel(children, caption)
+        if diagnostics:
+            diagnostics.record(
+                "instagram_carousel_container_created",
+                post_id=post_id,
+                child_count=len(children),
+                container_id=carousel_id,
+            )
         instagram.wait_until_ready(carousel_id)
+        if diagnostics:
+            diagnostics.record(
+                "instagram_carousel_container_ready",
+                post_id=post_id,
+                container_id=carousel_id,
+            )
         instagram_media_id = instagram.publish(carousel_id)
+        if diagnostics:
+            diagnostics.record(
+                "instagram_publish_confirmed",
+                post_id=post_id,
+                instagram_media_id=instagram_media_id,
+            )
     except Exception as error:
-        message = f"{type(error).__name__}: {error}"[:1000]
+        message = redact_diagnostic_text(
+            f"{type(error).__name__}: {error}"
+        )[:1000]
         try:
             set_status(
                 google,
@@ -772,7 +1126,20 @@ def process_post(
                 last_error=message,
                 cloudinary_public_ids=json.dumps(public_ids),
             )
+            if diagnostics:
+                diagnostics.record(
+                    "instagram_publish_failed",
+                    post_id=post_id,
+                    sheet_status="NEEDS_REVIEW",
+                    error=message,
+                )
         except Exception as sheet_error:
+            if diagnostics:
+                diagnostics.record(
+                    "instagram_failure_status_update_failed",
+                    post_id=post_id,
+                    error=f"{type(sheet_error).__name__}: {sheet_error}",
+                )
             raise RuntimeError(
                 f"Publishing failed ({message}); also failed to record "
                 f"NEEDS_REVIEW in Google Sheets: {sheet_error}"
@@ -794,7 +1161,14 @@ def process_post(
         last_error="",
         cloudinary_public_ids=json.dumps(public_ids),
     )
-    cleanup_posted_rows(google, cloudinary, headers, [row])
+    if diagnostics:
+        diagnostics.record(
+            "sheet_status_updated",
+            post_id=post_id,
+            status="POSTED",
+            instagram_media_id=instagram_media_id,
+        )
+    cleanup_posted_rows(google, cloudinary, headers, [row], diagnostics)
     print(f"Published post {post_id} as Instagram media {instagram_media_id}.")
 
 
@@ -827,27 +1201,70 @@ def google_from_environment():
 
 
 def record_row_error(google, headers, row, error):
-    message = f"{type(error).__name__}: {error}"[:1000]
+    message = redact_diagnostic_text(
+        f"{type(error).__name__}: {error}"
+    )[:1000]
     google.update_row(headers, row["_sheet_row"], {"last_error": message})
     row["last_error"] = message
     return message
 
 
-def prepare_pipeline():
+def prepare_pipeline(diagnostics=None):
     manifest = {"version": 1, "posts": []}
     save_pipeline_manifest(manifest)
     google = google_from_environment()
     headers, rows = google.read_sheet_rows()
     ready_rows = [row for row in rows if row["status"].upper() == "READY"]
+    if diagnostics:
+        statuses = {}
+        for row in rows:
+            status = row["status"].upper() or "(blank)"
+            statuses[status] = statuses.get(status, 0) + 1
+        diagnostics.record(
+            "sheet_queue_read",
+            sheet_row_count=len(rows),
+            status_counts=statuses,
+            ready_posts=[
+                {"post_id": row["post_id"], "sheet_row": row["_sheet_row"]}
+                for row in ready_rows
+            ],
+        )
     ready_ids = ", ".join(row["post_id"] for row in ready_rows) or "(none)"
     print(f"READY post IDs read from Sheet: {ready_ids}")
 
     drive_parent_id = required_env("GOOGLE_DRIVE_PARENT_FOLDER_ID")
     folders = build_folder_map(google.list_children(drive_parent_id))
+    if diagnostics:
+        diagnostics.record(
+            "drive_folder_index_loaded",
+            folder_count=len(folders),
+            ready_post_matches=[
+                {
+                    "post_id": row["post_id"],
+                    "folder_id": folders[row["post_id"]]["id"],
+                    "folder_name": folders[row["post_id"]]["name"],
+                }
+                for row in ready_rows
+                if row["post_id"] in folders
+            ],
+            ready_post_ids_without_folder=[
+                row["post_id"]
+                for row in ready_rows
+                if row["post_id"] not in folders
+            ],
+        )
     failures = []
 
     for row in ready_rows:
         post_id = row["post_id"]
+        if diagnostics:
+            diagnostics.record(
+                "ready_post_processing_started",
+                post_id=post_id,
+                sheet_row=row["_sheet_row"],
+                caption_characters=len(row["caption"]),
+                hashtag_input_characters=len(row["hashtags"]),
+            )
         try:
             validate_post_id(post_id)
         except ValueError as error:
@@ -862,6 +1279,13 @@ def prepare_pipeline():
             manifest["posts"].append(
                 {"post_id": post_id, "status": "invalid", "error": str(error)}
             )
+            if diagnostics:
+                diagnostics.record(
+                    "ready_post_rejected",
+                    post_id=post_id,
+                    sheet_status="NEEDS_REVIEW",
+                    error=f"{type(error).__name__}: {error}",
+                )
             continue
 
         folder = folders.get(post_id)
@@ -875,6 +1299,12 @@ def prepare_pipeline():
             manifest["posts"].append(
                 {"post_id": post_id, "status": "skipped", "error": message}
             )
+            if diagnostics:
+                diagnostics.record(
+                    "ready_post_skipped",
+                    post_id=post_id,
+                    reason="matching_drive_folder_not_found",
+                )
             continue
 
         post = {
@@ -887,7 +1317,30 @@ def prepare_pipeline():
             drive_files = google.list_children(folder["id"])
             images = validate_images(drive_files, post_id)
             build_caption(row["caption"], row["hashtags"])
+            if diagnostics:
+                diagnostics.record(
+                    "drive_images_validated",
+                    post_id=post_id,
+                    image_count=len(images),
+                    ordered_images=[
+                        {
+                            "file_id": image["id"],
+                            "name": image["name"],
+                            "mime_type": image["mimeType"],
+                            "source_bytes": image.get("size"),
+                        }
+                        for image in images
+                    ],
+                )
             for index, image in enumerate(images):
+                if diagnostics:
+                    diagnostics.record(
+                        "drive_image_download_started",
+                        post_id=post_id,
+                        image_index=index + 1,
+                        file_id=image["id"],
+                        name=image["name"],
+                    )
                 source_bytes = google.download_drive_file(image["id"])
                 compressed = compress_image(source_bytes, image["name"])
                 relative_path = (
@@ -908,6 +1361,17 @@ def prepare_pipeline():
                         "compressed_bytes": len(compressed),
                     }
                 )
+                if diagnostics:
+                    diagnostics.record(
+                        "image_compressed",
+                        post_id=post_id,
+                        image_index=index + 1,
+                        file_id=image["id"],
+                        name=image["name"],
+                        source_bytes=len(source_bytes),
+                        compressed_bytes=len(compressed),
+                        artifact_path=relative_path.as_posix(),
+                    )
 
             post["status"] = "prepared"
             source_size = sum(image["source_bytes"] for image in post["images"])
@@ -924,25 +1388,99 @@ def prepare_pipeline():
                 f"{source_size} -> {compressed_size} bytes "
                 f"({reduction:.1f}% reduction), JPEG max 1440 px, quality 85."
             )
+            if diagnostics:
+                diagnostics.record(
+                    "ready_post_prepared",
+                    post_id=post_id,
+                    image_count=len(images),
+                    source_bytes=source_size,
+                    compressed_bytes=compressed_size,
+                    reduction_percent=round(reduction, 2),
+                    image_outputs=[
+                        {
+                            "file_id": image["id"],
+                            "artifact_path": image["artifact_path"],
+                            "compressed_bytes": image["compressed_bytes"],
+                        }
+                        for image in post["images"]
+                    ],
+                )
         except Exception as error:
             post["status"] = "prepare_failed"
             post["error"] = record_row_error(google, headers, row, error)
             failures.append(post_id)
-            print(f"Failed to prepare post {post_id}: {error}", file=sys.stderr)
+            if diagnostics:
+                diagnostics.record(
+                    "ready_post_preparation_failed",
+                    post_id=post_id,
+                    error=f"{type(error).__name__}: {error}",
+                )
+            print(
+                f"Failed to prepare post {post_id}: "
+                f"{redact_diagnostic_text(error)}",
+                file=sys.stderr,
+            )
         manifest["posts"].append(post)
 
     save_pipeline_manifest(manifest)
+    if diagnostics:
+        diagnostics.set_outputs(
+            ready_posts=len(ready_rows),
+            prepared_posts=sum(
+                post["status"] == "prepared" for post in manifest["posts"]
+            ),
+            skipped_posts=sum(
+                post["status"] == "skipped" for post in manifest["posts"]
+            ),
+            failed_posts=sum(
+                post["status"] in {"invalid", "prepare_failed"}
+                for post in manifest["posts"]
+            ),
+            image_count=sum(
+                len(post.get("images", [])) for post in manifest["posts"]
+            ),
+            manifest_path="manifest.json",
+        )
     if failures:
         raise RuntimeError(
             "Preparation failed for READY post(s): " + ", ".join(failures)
         )
 
 
-def upload_pipeline():
+def upload_pipeline(diagnostics=None):
     manifest = load_pipeline_manifest()
     posts = [post for post in manifest["posts"] if post["status"] == "prepared"]
+    if diagnostics:
+        diagnostics.record(
+            "prepared_manifest_loaded",
+            post_count=len(manifest["posts"]),
+            prepared_posts=[
+                {
+                    "post_id": post["post_id"],
+                    "image_count": len(post.get("images", [])),
+                    "compressed_bytes": sum(
+                        image.get("compressed_bytes", 0)
+                        for image in post.get("images", [])
+                    ),
+                }
+                for post in posts
+            ],
+            other_post_statuses=[
+                {"post_id": post["post_id"], "status": post["status"]}
+                for post in manifest["posts"]
+                if post["status"] != "prepared"
+            ],
+        )
     if not posts:
         print("No prepared READY posts to upload to Cloudinary.")
+        if diagnostics:
+            diagnostics.set_outputs(
+                prepared_posts=0,
+                uploaded_posts=0,
+                failed_posts=0,
+                skipped_posts=0,
+                image_count=0,
+            )
         return
 
     google = google_from_environment()
@@ -964,20 +1502,65 @@ def upload_pipeline():
                 "Sheet row is missing or is no longer READY; skipping upload."
             )
             print(f"Skipping Cloudinary upload for post {post_id}: {post['error']}")
+            if diagnostics:
+                diagnostics.record(
+                    "cloudinary_post_skipped",
+                    post_id=post_id,
+                    reason=post["error"],
+                )
             continue
 
         try:
             images = validate_images(post["images"], post_id)
             public_ids, expected_ids = staged_public_ids(row, images)
+            if diagnostics:
+                diagnostics.record(
+                    "cloudinary_post_upload_started",
+                    post_id=post_id,
+                    sheet_row=row["_sheet_row"],
+                    sheet_status=row["status"],
+                    image_count=len(images),
+                    previously_saved_public_ids=public_ids,
+                    ordered_images=[
+                        {
+                            "file_id": image["id"],
+                            "name": image["name"],
+                            "compressed_bytes": image.get("compressed_bytes"),
+                            "public_id": expected_ids[index],
+                        }
+                        for index, image in enumerate(images)
+                    ],
+                )
             asset_folder = asset_folder_for(row)
             for index, image in enumerate(images):
                 image_path = pipeline_data_dir() / image["artifact_path"]
+                if diagnostics:
+                    diagnostics.record(
+                        "cloudinary_upload_started",
+                        post_id=post_id,
+                        image_index=index + 1,
+                        file_id=image["id"],
+                        artifact_path=image["artifact_path"],
+                        compressed_bytes=image_path.stat().st_size,
+                        public_id=expected_ids[index],
+                        asset_folder=asset_folder,
+                    )
                 returned_public_id = cloudinary.upload(
                     image_path.read_bytes(),
                     Path(image["name"]).stem + ".jpg",
                     expected_ids[index],
                     asset_folder,
                 )
+                if diagnostics:
+                    diagnostics.record(
+                        "cloudinary_upload_confirmed",
+                        post_id=post_id,
+                        image_index=index + 1,
+                        public_id=returned_public_id,
+                        http_status=getattr(
+                            cloudinary, "last_upload_http_status", None
+                        ),
+                    )
                 if index < len(public_ids):
                     public_ids[index] = returned_public_id
                 else:
@@ -992,12 +1575,28 @@ def upload_pipeline():
                 )
                 row["cloudinary_public_ids"] = json.dumps(public_ids)
                 row["last_error"] = ""
+                post["confirmed_image_uploads"] = index + 1
+                if diagnostics:
+                    diagnostics.record(
+                        "sheet_public_id_saved",
+                        post_id=post_id,
+                        image_index=index + 1,
+                        saved_public_ids=public_ids,
+                    )
                 if returned_public_id != expected_ids[index]:
                     raise RuntimeError(
                         "Cloudinary returned an unexpected public ID; the ID was "
                         "saved to the Sheet for safe recovery."
                     )
-                cloudinary.verify_delivery_url(returned_public_id)
+                verification = cloudinary.verify_delivery_url(returned_public_id)
+                if diagnostics:
+                    diagnostics.record(
+                        "cloudinary_delivery_verified",
+                        post_id=post_id,
+                        image_index=index + 1,
+                        public_id=returned_public_id,
+                        **(verification or {}),
+                    )
 
             post["status"] = "uploaded"
             post["public_ids"] = public_ids
@@ -1005,26 +1604,86 @@ def upload_pipeline():
                 f"Uploaded and verified {len(public_ids)} compressed Cloudinary "
                 f"images for post {post_id}."
             )
+            if diagnostics:
+                diagnostics.record(
+                    "cloudinary_post_upload_completed",
+                    post_id=post_id,
+                    image_count=len(public_ids),
+                    public_ids=public_ids,
+                )
         except Exception as error:
             post["status"] = "upload_failed"
-            post["error"] = f"{type(error).__name__}: {error}"[:1000]
+            post["error"] = redact_diagnostic_text(
+                f"{type(error).__name__}: {error}"
+            )[:1000]
             failures.append(post_id)
+            if diagnostics:
+                diagnostics.record(
+                    "cloudinary_post_upload_failed",
+                    post_id=post_id,
+                    sheet_status=row["status"],
+                    saved_public_ids_raw=row.get("cloudinary_public_ids", ""),
+                    error=post["error"],
+                )
             try:
                 record_row_error(google, headers, row, error)
             except Exception as sheet_error:
-                post["error"] += (
-                    f"; failed to record error in Google Sheets: {sheet_error}"
+                post["error"] = redact_diagnostic_text(
+                    post["error"]
+                    + "; failed to record error in Google Sheets: "
+                    + str(sheet_error)
                 )
-            print(f"Failed to upload post {post_id}: {error}", file=sys.stderr)
+            print(
+                f"Failed to upload post {post_id}: "
+                f"{redact_diagnostic_text(error)}",
+                file=sys.stderr,
+            )
 
     save_pipeline_manifest(manifest)
+    if diagnostics:
+        diagnostics.set_outputs(
+            prepared_posts=len(posts),
+            uploaded_posts=sum(
+                post["status"] == "uploaded" for post in posts
+            ),
+            failed_posts=sum(
+                post["status"] == "upload_failed" for post in posts
+            ),
+            skipped_posts=sum(post["status"] == "skipped" for post in posts),
+            image_count=sum(
+                post.get(
+                    "confirmed_image_uploads",
+                    len(post.get("public_ids", [])),
+                )
+                for post in posts
+            ),
+            manifest_path="manifest.json",
+        )
     if failures:
         raise RuntimeError("Cloudinary upload failed for post(s): " + ", ".join(failures))
 
 
-def publish_pipeline():
+def publish_pipeline(diagnostics=None):
     manifest = load_pipeline_manifest()
     posts = [post for post in manifest["posts"] if post["status"] == "uploaded"]
+    if diagnostics:
+        diagnostics.record(
+            "cloudinary_manifest_loaded",
+            post_count=len(manifest["posts"]),
+            uploaded_posts=[
+                {
+                    "post_id": post["post_id"],
+                    "image_count": len(post.get("images", [])),
+                    "public_ids": post.get("public_ids", []),
+                }
+                for post in posts
+            ],
+            other_post_statuses=[
+                {"post_id": post["post_id"], "status": post["status"]}
+                for post in manifest["posts"]
+                if post["status"] != "uploaded"
+            ],
+        )
     google = google_from_environment()
     headers, rows = google.read_sheet_rows()
     rows_by_id = {row["post_id"]: row for row in rows}
@@ -1036,14 +1695,35 @@ def publish_pipeline():
     failures = []
 
     try:
-        cleanup_posted_rows(google, cloudinary, headers, rows)
+        cleanup_posted_rows(google, cloudinary, headers, rows, diagnostics)
     except Exception as error:
-        failures.append(f"previous cleanup: {error}")
-        print(f"Failed to clean up previously posted assets: {error}", file=sys.stderr)
+        failure = redact_diagnostic_text(error)
+        failures.append(f"previous cleanup: {failure}")
+        if diagnostics:
+            diagnostics.record(
+                "previous_cloudinary_cleanup_failed",
+                error=f"{type(error).__name__}: {error}",
+            )
+        print(
+            f"Failed to clean up previously posted assets: {failure}",
+            file=sys.stderr,
+        )
 
     if not posts:
         print("No fully uploaded READY posts to publish.")
         save_pipeline_manifest(manifest)
+        if diagnostics:
+            diagnostics.set_outputs(
+                uploaded_posts=0,
+                published_posts=0,
+                failed_posts=0,
+                cleanup_failed_posts=len(failures),
+                skipped_posts=0,
+                previous_cleanup_failures=sum(
+                    failure.startswith("previous cleanup:") for failure in failures
+                ),
+                manifest_path="manifest.json",
+            )
         if failures:
             raise RuntimeError("Publishing pipeline errors: " + "; ".join(failures))
         return
@@ -1053,6 +1733,7 @@ def publish_pipeline():
         required_env("INSTAGRAM_ACCESS_TOKEN"),
         meta_graph_api_version(),
     )
+    instagram.diagnostics = diagnostics
     print("Waiting 7 seconds between Cloudinary upload and Instagram publishing.")
     time.sleep(7)
     for post in posts:
@@ -1064,8 +1745,26 @@ def publish_pipeline():
                 "Sheet row is missing or is no longer READY; skipping Instagram."
             )
             print(f"Skipping Instagram publish for post {post_id}: {post['error']}")
+            if diagnostics:
+                diagnostics.record(
+                    "instagram_post_skipped",
+                    post_id=post_id,
+                    reason=post["error"],
+                )
             continue
 
+        if diagnostics:
+            diagnostics.record(
+                "instagram_sheet_row_loaded",
+                post_id=post_id,
+                sheet_row=row["_sheet_row"],
+                sheet_status=row["status"],
+                caption_characters=len(row["caption"]),
+                hashtag_input_characters=len(row["hashtags"]),
+                saved_public_ids=parse_public_ids(
+                    row.get("cloudinary_public_ids", "")
+                ),
+            )
         try:
             process_post(
                 google,
@@ -1075,20 +1774,69 @@ def publish_pipeline():
                 row,
                 post["images"],
                 assets_in_target_folder=True,
+                diagnostics=diagnostics,
             )
             post["status"] = "posted"
             post["instagram_media_id"] = row["ig_media_id"]
+            if diagnostics:
+                diagnostics.record(
+                    "instagram_post_published",
+                    post_id=post_id,
+                    sheet_status=row["status"],
+                    instagram_media_id=row["ig_media_id"],
+                )
         except Exception as error:
+            post_was_posted = row["status"].upper() == "POSTED"
             post["status"] = (
-                "posted_cleanup_failed"
-                if row["status"].upper() == "POSTED"
-                else "publish_failed"
+                "posted_cleanup_failed" if post_was_posted else "publish_failed"
             )
-            post["error"] = f"{type(error).__name__}: {error}"[:1000]
+            if post_was_posted:
+                post["instagram_media_id"] = row.get("ig_media_id", "")
+            post["error"] = redact_diagnostic_text(
+                f"{type(error).__name__}: {error}"
+            )[:1000]
             failures.append(f"{post_id}: {post['error']}")
-            print(f"Failed to publish post {post_id}: {error}", file=sys.stderr)
+            if diagnostics:
+                diagnostics.record(
+                    "instagram_post_failed",
+                    post_id=post_id,
+                    resulting_sheet_status=row["status"],
+                    instagram_media_id=row.get("ig_media_id", ""),
+                    error=post["error"],
+                )
+            print(
+                f"Failed to publish post {post_id}: "
+                f"{redact_diagnostic_text(error)}",
+                file=sys.stderr,
+            )
 
     save_pipeline_manifest(manifest)
+    if diagnostics:
+        diagnostics.set_outputs(
+            uploaded_posts=len(posts),
+            published_posts=sum(
+                post["status"] in {"posted", "posted_cleanup_failed"}
+                for post in posts
+            ),
+            failed_posts=sum(
+                post["status"] == "publish_failed" for post in posts
+            ),
+            cleanup_failed_posts=sum(
+                post["status"] == "posted_cleanup_failed" for post in posts
+            )
+            + sum(failure.startswith("previous cleanup:") for failure in failures),
+            skipped_posts=sum(post["status"] == "skipped" for post in posts),
+            instagram_media_ids=[
+                {
+                    "post_id": post["post_id"],
+                    "instagram_media_id": post.get("instagram_media_id", ""),
+                    "cleanup_status": post["status"],
+                }
+                for post in posts
+                if post["status"] in {"posted", "posted_cleanup_failed"}
+            ],
+            manifest_path="manifest.json",
+        )
     if failures:
         raise RuntimeError("Publishing pipeline errors: " + "; ".join(failures))
 
@@ -1107,7 +1855,13 @@ def main(mode=None, stage=None):
     if stage in pipeline_stages:
         if stage == "publish" and mode != "prod":
             raise ValueError("The publish stage only runs in prod mode.")
-        pipeline_stages[stage]()
+        diagnostics = JobDiagnostics(stage, mode)
+        try:
+            pipeline_stages[stage](diagnostics)
+        except Exception as error:
+            diagnostics.finish("failed", error)
+            raise
+        diagnostics.finish("succeeded")
         return
     if stage != "all":
         raise ValueError("PUBLISH_STAGE must be prepare, upload, publish, or all.")
@@ -1198,7 +1952,14 @@ def main(mode=None, stage=None):
 
 if __name__ == "__main__":
     try:
-        main()
+        try:
+            main()
+        except Exception as error:
+            print(
+                f"{type(error).__name__}: {redact_diagnostic_text(error)}",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
     except Exception as error:
         print(f"ERROR: {error}", file=sys.stderr)
         raise

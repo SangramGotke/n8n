@@ -2,7 +2,8 @@ import json
 import os
 import tempfile
 import unittest
-from io import BytesIO
+from contextlib import redirect_stdout
+from io import BytesIO, StringIO
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -11,6 +12,7 @@ from PIL import Image
 from scripts.publish_instagram import (
     Cloudinary,
     Instagram,
+    JobDiagnostics,
     asset_folder_for,
     build_caption,
     build_folder_map,
@@ -118,6 +120,80 @@ class PublisherHelpersTests(unittest.TestCase):
 
         self.assertIs(response, success)
         self.assertEqual(send.call_count, 2)
+
+    def test_job_diagnostics_redact_secrets_and_write_action_summary(self):
+        with tempfile.TemporaryDirectory() as data_dir:
+            summary_path = Path(data_dir) / "summary.md"
+            environment = {
+                "PIPELINE_DATA_DIR": data_dir,
+                "GITHUB_STEP_SUMMARY": str(summary_path),
+                "GITHUB_EVENT_NAME": "workflow_dispatch",
+                "INSTAGRAM_ACCESS_TOKEN": "private-token-value",
+                "CLOUDINARY_API_SECRET": "private-cloudinary-secret",
+            }
+            output = StringIO()
+            with (
+                patch.dict(os.environ, environment, clear=True),
+                redirect_stdout(output),
+            ):
+                diagnostics = JobDiagnostics("upload", "prod")
+                diagnostics.record(
+                    "cloudinary_upload_confirmed",
+                    post_id="123",
+                    public_id="ig-posts/123/image-a",
+                    api_secret="private-cloudinary-secret",
+                    asset_folder="instagram/123 - confidential caption text",
+                )
+                diagnostics.set_outputs(uploaded_posts=1, image_count=2)
+                diagnostics.finish(
+                    "failed",
+                    RuntimeError(
+                        "Instagram token private-token-value rejected"
+                    ),
+                )
+
+            report_path = Path(data_dir) / "reports" / "upload.json"
+            report_text = report_path.read_text(encoding="utf-8")
+            summary_text = summary_path.read_text(encoding="utf-8")
+            log_text = output.getvalue()
+            self.assertIn("ig-posts/123/image-a", report_text)
+            self.assertIn("cloudinary_upload_confirmed", report_text)
+            for content in (report_text, summary_text, log_text):
+                self.assertNotIn("private-token-value", content)
+                self.assertNotIn("private-cloudinary-secret", content)
+                self.assertNotIn("confidential caption text", content)
+            self.assertEqual(json.loads(report_text)["status"], "failed")
+            self.assertIn("Events recorded:", summary_text)
+            self.assertIn("[REDACTED]", log_text)
+
+    def test_main_persists_failure_details_when_stage_raises(self):
+        with tempfile.TemporaryDirectory() as data_dir:
+            environment = {
+                "PIPELINE_DATA_DIR": data_dir,
+                "GITHUB_STEP_SUMMARY": str(Path(data_dir) / "summary.md"),
+            }
+            with (
+                patch.dict(os.environ, environment, clear=True),
+                patch(
+                    "scripts.publish_instagram.prepare_pipeline",
+                    side_effect=RuntimeError("simulated preparation failure"),
+                ),
+            ):
+                with self.assertRaisesRegex(
+                    RuntimeError, "simulated preparation failure"
+                ):
+                    main("prod", "prepare")
+
+            report = json.loads(
+                (Path(data_dir) / "reports" / "prepare.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(report["status"], "failed")
+            self.assertEqual(
+                report["error"]["message"], "simulated preparation failure"
+            )
+            self.assertEqual(report["events"][-1]["event"], "job_finished")
 
     def test_build_caption_formats_hashtags(self):
         self.assertEqual(
@@ -256,6 +332,36 @@ class PublisherHelpersTests(unittest.TestCase):
             instagram.create_carousel_item("https://cloudinary.example/image.jpg")
 
         self.assertEqual(session.request.call_count, 1)
+
+    def test_instagram_container_polls_are_recorded(self):
+        with tempfile.TemporaryDirectory() as data_dir:
+            with patch.dict(
+                os.environ,
+                {"PIPELINE_DATA_DIR": data_dir},
+                clear=True,
+            ):
+                diagnostics = JobDiagnostics("publish", "prod")
+                instagram = Instagram.__new__(Instagram)
+                instagram.diagnostics = diagnostics
+                instagram._request = Mock(
+                    return_value={
+                        "status_code": "FINISHED",
+                        "status": "Media is ready",
+                    }
+                )
+
+                instagram.wait_until_ready("child-container")
+
+                poll_events = [
+                    event
+                    for event in diagnostics.report["events"]
+                    if event["event"] == "instagram_container_status"
+                ]
+                self.assertEqual(len(poll_events), 1)
+                self.assertEqual(
+                    poll_events[0]["container_id"], "child-container"
+                )
+                self.assertEqual(poll_events[0]["status_code"], "FINISHED")
 
     def test_asset_folder_uses_post_id_and_sanitized_caption_first_line(self):
         self.assertEqual(
@@ -570,12 +676,37 @@ class PublisherHelpersTests(unittest.TestCase):
                 google.list_children.side_effect = [[folder], images]
                 google.download_drive_file.return_value = source.getvalue()
 
-                prepare_pipeline()
-                manifest = load_pipeline_manifest()
+                diagnostics = JobDiagnostics("prepare", "prod")
+                prepare_pipeline(diagnostics)
+                diagnostics.finish("succeeded")
+                manifest = json.loads(
+                    (
+                        Path(environment["PIPELINE_DATA_DIR"])
+                        / "manifest.json"
+                    ).read_text(encoding="utf-8")
+                )
 
             post = manifest["posts"][0]
             self.assertEqual(post["status"], "prepared")
             self.assertEqual(len(post["images"]), 2)
+            report = json.loads(
+                (
+                    Path(environment["PIPELINE_DATA_DIR"])
+                    / "reports"
+                    / "prepare.json"
+                ).read_text(encoding="utf-8")
+            )
+            compressed_events = [
+                event
+                for event in report["events"]
+                if event["event"] == "image_compressed"
+            ]
+            self.assertEqual(len(compressed_events), 2)
+            self.assertGreater(
+                compressed_events[0]["source_bytes"],
+                compressed_events[0]["compressed_bytes"],
+            )
+            self.assertEqual(report["outputs"]["prepared_posts"], 1)
             output_path = Path(environment["PIPELINE_DATA_DIR"]) / post["images"][0][
                 "artifact_path"
             ]
@@ -606,6 +737,88 @@ class PublisherHelpersTests(unittest.TestCase):
                 self.assertEqual(
                     load_pipeline_manifest(), {"version": 1, "posts": []}
                 )
+
+    def test_prepare_report_keeps_successes_and_partial_failure_details(self):
+        source = BytesIO()
+        Image.new("RGB", (20, 20), "purple").save(source, format="PNG")
+        image_bytes = source.getvalue()
+        rows = [
+            {
+                "post_id": post_id,
+                "status": "READY",
+                "caption": "Caption",
+                "hashtags": "",
+                "ig_media_id": "",
+                "last_error": "",
+                "cloudinary_public_ids": "",
+                "_sheet_row": index + 2,
+            }
+            for index, post_id in enumerate(("123", "124"))
+        ]
+        folders = [
+            {
+                "id": f"folder-{row['post_id']}",
+                "name": f"{row['post_id']} - Topic",
+                "mimeType": "application/vnd.google-apps.folder",
+            }
+            for row in rows
+        ]
+        images = [
+            [
+                {"id": f"{post_id}-a", "name": "01.png", "mimeType": "image/png"},
+                {"id": f"{post_id}-b", "name": "02.png", "mimeType": "image/png"},
+            ]
+            for post_id in ("123", "124")
+        ]
+
+        with tempfile.TemporaryDirectory() as data_dir:
+            environment = {
+                "PIPELINE_DATA_DIR": data_dir,
+                "GOOGLE_SERVICE_ACCOUNT_JSON": "{}",
+                "GOOGLE_DRIVE_PARENT_FOLDER_ID": "parent",
+                "GOOGLE_SHEET_ID": "sheet",
+                "GOOGLE_SHEET_TAB": "Posts",
+            }
+            with (
+                patch.dict(os.environ, environment, clear=True),
+                patch("scripts.publish_instagram.GoogleApis") as google_class,
+            ):
+                google = google_class.return_value
+                google.read_sheet_rows.return_value = ([], rows)
+                google.list_children.side_effect = [folders, *images]
+                google.download_drive_file.side_effect = [
+                    image_bytes,
+                    b"not-an-image",
+                    image_bytes,
+                    image_bytes,
+                ]
+                diagnostics = JobDiagnostics("prepare", "prod")
+                try:
+                    prepare_pipeline(diagnostics)
+                except RuntimeError as error:
+                    diagnostics.finish("failed", error)
+                else:
+                    self.fail("Expected one invalid image to fail preparation")
+
+            manifest = json.loads(
+                (Path(data_dir) / "manifest.json").read_text(encoding="utf-8")
+            )
+            report = json.loads(
+                (Path(data_dir) / "reports" / "prepare.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(
+                [post["status"] for post in manifest["posts"]],
+                ["prepare_failed", "prepared"],
+            )
+            self.assertEqual(report["outputs"]["prepared_posts"], 1)
+            self.assertEqual(report["outputs"]["failed_posts"], 1)
+            self.assertIn(
+                "ready_post_preparation_failed",
+                [event["event"] for event in report["events"]],
+            )
+            self.assertEqual(report["status"], "failed")
 
     def test_upload_pipeline_records_ids_and_verifies_delivery_urls(self):
         with tempfile.TemporaryDirectory() as data_dir:
@@ -669,12 +882,33 @@ class PublisherHelpersTests(unittest.TestCase):
                 )
                 cloudinary = cloudinary_class.return_value
                 cloudinary.upload.side_effect = expected_ids
+                cloudinary.last_upload_http_status = 200
+                cloudinary.verify_delivery_url.return_value = {
+                    "http_status": 200,
+                    "content_type": "image/jpeg",
+                    "jpeg_signature_bytes_read": 3,
+                }
 
-                upload_pipeline()
+                diagnostics = JobDiagnostics("upload", "prod")
+                upload_pipeline(diagnostics)
+                diagnostics.finish("succeeded")
                 output_manifest = load_pipeline_manifest()
 
             self.assertEqual(output_manifest["posts"][0]["status"], "uploaded")
             self.assertEqual(output_manifest["posts"][0]["public_ids"], expected_ids)
+            upload_report = json.loads(
+                (
+                    Path(data_dir) / "reports" / "upload.json"
+                ).read_text(encoding="utf-8")
+            )
+            self.assertEqual(upload_report["outputs"]["uploaded_posts"], 1)
+            self.assertEqual(
+                sum(
+                    event["event"] == "cloudinary_delivery_verified"
+                    for event in upload_report["events"]
+                ),
+                2,
+            )
             self.assertEqual(
                 cloudinary.verify_delivery_url.call_args_list,
                 [unittest.mock.call(public_id) for public_id in expected_ids],
@@ -734,15 +968,29 @@ class PublisherHelpersTests(unittest.TestCase):
                     ["post_id", "status", "caption", "hashtags", "cloudinary_public_ids"],
                     [row],
                 )
-                cloudinary_class.return_value.upload.side_effect = [
+                cloudinary = cloudinary_class.return_value
+                cloudinary.upload.side_effect = [
                     first_id,
                     RuntimeError("simulated Cloudinary outage"),
                 ]
+                cloudinary.last_upload_http_status = 200
+                cloudinary.verify_delivery_url.return_value = {
+                    "http_status": 200,
+                    "content_type": "image/jpeg",
+                    "jpeg_signature_bytes_read": 3,
+                }
 
-                with self.assertRaisesRegex(RuntimeError, "upload failed"):
-                    upload_pipeline()
+                diagnostics = JobDiagnostics("upload", "prod")
+                with self.assertRaisesRegex(RuntimeError, "upload failed") as error:
+                    upload_pipeline(diagnostics)
+                diagnostics.finish("failed", error.exception)
                 output_manifest = load_pipeline_manifest()
 
+            report = json.loads(
+                (Path(data_dir) / "reports" / "upload.json").read_text(
+                    encoding="utf-8"
+                )
+            )
             self.assertEqual(
                 json.loads(google.update_row.call_args_list[0].args[2]["cloudinary_public_ids"]),
                 [first_id],
@@ -752,6 +1000,13 @@ class PublisherHelpersTests(unittest.TestCase):
                 "upload_failed",
             )
             self.assertEqual(row["last_error"], "RuntimeError: simulated Cloudinary outage")
+            self.assertEqual(report["status"], "failed")
+            self.assertEqual(report["outputs"]["failed_posts"], 1)
+            self.assertEqual(report["outputs"]["image_count"], 1)
+            self.assertIn(
+                "cloudinary_post_upload_failed",
+                [event["event"] for event in report["events"]],
+            )
 
     def test_publish_pipeline_waits_and_uses_sheet_caption_and_hashtags(self):
         with tempfile.TemporaryDirectory() as data_dir:
@@ -818,7 +1073,9 @@ class PublisherHelpersTests(unittest.TestCase):
                     [row],
                 )
 
-                publish_pipeline()
+                diagnostics = JobDiagnostics("publish", "prod")
+                publish_pipeline(diagnostics)
+                diagnostics.finish("succeeded")
                 output_manifest = load_pipeline_manifest()
 
             sleep.assert_called_once_with(7)
@@ -828,6 +1085,25 @@ class PublisherHelpersTests(unittest.TestCase):
             self.assertEqual(output_manifest["posts"][0]["status"], "posted")
             self.assertEqual(
                 output_manifest["posts"][0]["instagram_media_id"], "published-id"
+            )
+            publish_report = json.loads(
+                (Path(data_dir) / "reports" / "publish.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(
+                publish_report["outputs"]["instagram_media_ids"],
+                [
+                    {
+                        "post_id": "123",
+                        "instagram_media_id": "published-id",
+                        "cleanup_status": "posted",
+                    }
+                ],
+            )
+            self.assertIn(
+                "instagram_post_published",
+                [event["event"] for event in publish_report["events"]],
             )
 
     def test_publish_pipeline_retries_posted_asset_cleanup_without_new_posts(self):
@@ -879,6 +1155,93 @@ class PublisherHelpersTests(unittest.TestCase):
                 "ig-posts/123/image-a"
             )
             instagram_class.assert_not_called()
+
+    def test_publish_report_counts_confirmed_post_when_asset_cleanup_fails(self):
+            with tempfile.TemporaryDirectory() as data_dir:
+                post = {
+                    "post_id": "123",
+                    "status": "uploaded",
+                    "images": [
+                        {"id": "file-a", "name": "01.jpg", "mimeType": "image/jpeg"},
+                        {"id": "file-b", "name": "02.jpg", "mimeType": "image/jpeg"},
+                    ],
+                }
+                with (Path(data_dir) / "manifest.json").open("w", encoding="utf-8") as file:
+                    json.dump({"version": 1, "posts": [post]}, file)
+                row = {
+                    "post_id": "123",
+                    "status": "READY",
+                    "caption": "Caption",
+                    "hashtags": "",
+                    "ig_media_id": "",
+                    "last_error": "",
+                    "cloudinary_public_ids": json.dumps(
+                        [public_id_for("123", "file-a"), public_id_for("123", "file-b")]
+                    ),
+                    "_sheet_row": 2,
+                }
+                environment = {
+                    "PIPELINE_DATA_DIR": data_dir,
+                    "GOOGLE_SERVICE_ACCOUNT_JSON": "{}",
+                    "GOOGLE_SHEET_ID": "sheet-id",
+                    "GOOGLE_SHEET_TAB": "Posts",
+                    "CLOUDINARY_CLOUD_NAME": "cloud",
+                    "CLOUDINARY_API_KEY": "key",
+                    "CLOUDINARY_API_SECRET": "secret",
+                    "INSTAGRAM_USER_ID": "ig-user",
+                    "INSTAGRAM_ACCESS_TOKEN": "token",
+                }
+
+                def post_then_cleanup_fails(*args, **kwargs):
+                    args[4]["status"] = "POSTED"
+                    args[4]["ig_media_id"] = "confirmed-media-id"
+                    raise RuntimeError("simulated cleanup failure")
+
+                with (
+                    patch.dict(os.environ, environment, clear=True),
+                    patch("scripts.publish_instagram.GoogleApis") as google_class,
+                    patch("scripts.publish_instagram.Cloudinary"),
+                    patch("scripts.publish_instagram.Instagram"),
+                    patch(
+                        "scripts.publish_instagram.process_post",
+                        side_effect=post_then_cleanup_fails,
+                    ),
+                    patch("scripts.publish_instagram.time.sleep"),
+                ):
+                    google_class.return_value.read_sheet_rows.return_value = (
+                        [
+                            "post_id",
+                            "status",
+                            "caption",
+                            "hashtags",
+                            "ig_media_id",
+                            "last_error",
+                            "cloudinary_public_ids",
+                        ],
+                        [row],
+                    )
+                    diagnostics = JobDiagnostics("publish", "prod")
+                    try:
+                        publish_pipeline(diagnostics)
+                    except RuntimeError as error:
+                        diagnostics.finish("failed", error)
+                    else:
+                        self.fail("Expected cleanup failure to fail the publishing stage")
+
+                report = json.loads(
+                    (Path(data_dir) / "reports" / "publish.json").read_text(
+                        encoding="utf-8"
+                    )
+                )
+                self.assertEqual(report["outputs"]["published_posts"], 1)
+                self.assertEqual(report["outputs"]["failed_posts"], 0)
+                self.assertEqual(report["outputs"]["cleanup_failed_posts"], 1)
+                self.assertEqual(
+                    report["outputs"]["instagram_media_ids"][0][
+                        "instagram_media_id"
+                    ],
+                    "confirmed-media-id",
+                )
 
     def test_poll_without_matching_folder_does_not_require_publish_credentials(self):
         environment = {

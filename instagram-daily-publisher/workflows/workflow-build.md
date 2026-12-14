@@ -36,6 +36,17 @@ exponential backoff and jitter for Google APIs and idempotent Cloudinary
 operations. Instagram status reads are retried; Instagram create/publish POSTs
 are not replayed after ambiguous outcomes, to avoid duplicate posts.
 
+Each job emits timestamped structured JSON progress lines and writes a durable
+report under `pipeline-data/reports/`. Prepare and Cloudinary reports travel
+with their existing one-day artifacts; Instagram uploads its report and final
+manifest as `instagram-publish-report`, also retained for one day. A job summary
+shows its GitHub result and points to the report artifact. Reports retain
+partial per-post/per-image progress when a stage fails; a summary indicates
+when setup failed before the publisher could create a report. Secrets are
+redacted, resource IDs in configuration are masked, and captions, hashtags,
+and image contents are omitted. No additional repository secrets or variables
+are required.
+
 Configure the repository variables and secrets listed in the root
 [README](../README.md). A Sheet `post_id` must be numeric and maps to the
 leading digits in a Drive folder named `<post_id> - <Topic Title>`. Keep the

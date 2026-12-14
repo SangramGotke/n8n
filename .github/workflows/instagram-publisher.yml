@@ -59,8 +59,23 @@ jobs:
         with:
           name: prepared-instagram-posts
           path: pipeline-data/
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 1
+
+      - name: Add prepare result to Actions summary
+        if: always()
+        env:
+          JOB_RESULT: ${{ job.status }}
+        run: |
+          {
+            echo "### Prepare job result"
+            echo "- GitHub job status: \`$JOB_RESULT\`"
+            if [ -f pipeline-data/reports/prepare.json ]; then
+              echo "- Detailed inputs, outputs, and per-post events are in the \`prepared-instagram-posts\` artifact."
+            else
+              echo "- No publisher report was created; the job likely failed before the publisher started."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
   cloudinary:
     name: Upload compressed images to Cloudinary
@@ -105,8 +120,23 @@ jobs:
         with:
           name: cloudinary-instagram-posts
           path: pipeline-data/
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 1
+
+      - name: Add Cloudinary result to Actions summary
+        if: always()
+        env:
+          JOB_RESULT: ${{ job.status }}
+        run: |
+          {
+            echo "### Cloudinary job result"
+            echo "- GitHub job status: \`$JOB_RESULT\`"
+            if [ -f pipeline-data/reports/upload.json ]; then
+              echo "- Detailed inputs, outputs, and per-image events are in the \`cloudinary-instagram-posts\` artifact."
+            else
+              echo "- No publisher report was created; the job likely failed before the publisher started."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
   instagram:
     name: Publish confirmed Cloudinary carousels
@@ -154,3 +184,29 @@ jobs:
 
       - name: Wait 7 seconds, then publish Instagram carousels
         run: python instagram-daily-publisher/scripts/publish_instagram.py
+
+      - name: Upload Instagram job report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: instagram-publish-report
+          path: |
+            pipeline-data/manifest.json
+            pipeline-data/reports/
+          if-no-files-found: warn
+          retention-days: 1
+
+      - name: Add Instagram result to Actions summary
+        if: always()
+        env:
+          JOB_RESULT: ${{ job.status }}
+        run: |
+          {
+            echo "### Instagram job result"
+            echo "- GitHub job status: \`$JOB_RESULT\`"
+            if [ -f pipeline-data/reports/publish.json ]; then
+              echo "- Detailed inputs, outputs, and per-post events are in the \`instagram-publish-report\` artifact."
+            else
+              echo "- No publisher report was created; the job likely failed before the publisher started."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
