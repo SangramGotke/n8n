@@ -1,6 +1,6 @@
 # GitHub Actions Instagram carousel publisher
 
-GitHub Actions polls every 5 minutes in `prod` mode. It proceeds only when a
+GitHub Actions polls every 10 minutes in `prod` mode. It proceeds only when a
 `READY` Sheet row has a matching Drive post folder; otherwise it exits without
 initializing Cloudinary or Instagram. Manual runs offer two modes:
 
@@ -92,11 +92,10 @@ currently supported version.
 Use **Actions → Publish Instagram carousel → Run workflow** and choose `prod`
 to publish every eligible `READY` row; this is also the manual default. Choose
 `dev` only to stage assets without publishing. The scheduled action runs in
-`prod` automatically on the 5-minute UTC cron schedule (`*/5 * * * *`) and
-checks all eligible `READY` rows on each run. Five minutes is GitHub Actions'
-shortest supported schedule interval. GitHub may still delay or drop scheduled
-starts, so exact start times are not guaranteed. The repository must be on the
-default branch for the schedule to run.
+`prod` automatically on the 10-minute UTC cron schedule (`*/10 * * * *`) and
+checks the Sheet status and matching Drive folders on each run. GitHub may still
+delay or drop scheduled starts, so exact start times are not guaranteed. The
+repository must be on the default branch for the schedule to run.
 
 ## Publishing, failures, and recovery
 
