@@ -1,9 +1,10 @@
 import json
 import os
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts.publish_instagram import (
+    Cloudinary,
     build_caption,
     build_folder_map,
     column_letter,
@@ -95,6 +96,34 @@ class PublisherHelpersTests(unittest.TestCase):
         self.assertEqual(public_id_for("123", "drive_file"), "ig-posts/123/drive_file")
         self.assertEqual(column_letter(27), "AA")
         self.assertEqual(parse_public_ids('["first","second"]'), ["first", "second"])
+
+    def test_cloudinary_signature_matches_official_reference_vector(self):
+        cloudinary = Cloudinary("cloud", "key", "abcd")
+        self.assertEqual(
+            cloudinary._signature({"timestamp": "1315060510"}),
+            "a21ad0f63beb4de2e5575204b79ab90bffb02c10",
+        )
+
+    def test_cloudinary_upload_uses_basic_auth_without_manual_signature(self):
+        response = Mock(ok=True)
+        response.json.return_value = {"public_id": "ig-posts/123/image-id"}
+        with patch("requests.post", return_value=response) as post:
+            cloudinary = Cloudinary("cloud", "key", "secret")
+            public_id = cloudinary.upload(b"image-bytes", "image.jpg", "ig-posts/123/image-id")
+
+        self.assertEqual(public_id, "ig-posts/123/image-id")
+        _, kwargs = post.call_args
+        self.assertEqual(kwargs["auth"], ("key", "secret"))
+        self.assertEqual(
+            kwargs["data"],
+            {
+                "public_id": "ig-posts/123/image-id",
+                "overwrite": "true",
+                "unique_filename": "false",
+            },
+        )
+        self.assertNotIn("signature", kwargs["data"])
+        self.assertNotIn("timestamp", kwargs["data"])
 
     def test_post_id_must_be_numeric(self):
         with self.assertRaisesRegex(ValueError, "Invalid post_id"):

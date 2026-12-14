@@ -59,6 +59,13 @@ In the repository's **Settings → Secrets and variables → Actions**, add:
 - `INSTAGRAM_USER_ID` — Instagram professional account ID.
 - `META_GRAPH_API_VERSION` — a currently supported version.
 
+Cloudinary uploads use HTTP Basic Authentication with the API key and API
+secret, which Cloudinary recommends for backend uploads. Ensure the Cloudinary
+cloud name, API key, and API secret all come from the same product environment.
+If uploads still return HTTP 401 after this change, update those GitHub values
+from the Cloudinary Console; the repository cannot validate or repair rotated
+credentials.
+
 The Instagram account must be a professional (Business or Creator) account
 connected to a Facebook Page, and the Meta app/token must have the required
 Instagram publishing permissions. Set a currently supported Graph API version.

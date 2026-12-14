@@ -224,21 +224,16 @@ class Cloudinary:
         import requests
 
         params = {
-            "timestamp": str(int(time.time())),
             "public_id": public_id,
             "overwrite": "true",
             "unique_filename": "false",
         }
-        data = {
-            **params,
-            "api_key": self.api_key,
-            "signature": self._signature(params),
-        }
         url = f"{CLOUDINARY_API}/{quote(self.cloud_name, safe='')}/image/upload"
         response = requests.post(
             url,
-            data=data,
+            data=params,
             files={"file": (filename, content)},
+            auth=(self.api_key, self.api_secret),
             timeout=(15, 120),
         )
         ensure_success(response, f"Upload image {filename} to Cloudinary")
