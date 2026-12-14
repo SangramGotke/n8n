@@ -12,7 +12,7 @@ on:
           - prod
         default: dev
   schedule:
-    - cron: "*/3 * * * *"
+    - cron: "*/5 * * * *"
 
 permissions:
   contents: read

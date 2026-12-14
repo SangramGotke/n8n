@@ -3,7 +3,7 @@
 The automation is defined in
 [`.github/workflows/instagram-publisher.yml`](../../.github/workflows/instagram-publisher.yml)
 and invokes [`scripts/publish_instagram.py`](../scripts/publish_instagram.py).
-It has a 3-minute schedule and a manual `workflow_dispatch` trigger with
+It has a 5-minute schedule and a manual `workflow_dispatch` trigger with
 `dev` and `prod` choices.
 
 - Manual **dev** uploads Drive images to Cloudinary and records each returned
