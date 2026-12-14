@@ -1,7 +1,7 @@
 # GitHub Actions Instagram carousel publisher
 
 GitHub Actions is the automation orchestrator. A scheduled run starts every
-15 minutes and always runs in `prod` mode. Manual runs offer two modes:
+3 minutes and always runs in `prod` mode. Manual runs offer two modes:
 
 - **dev** downloads the matching READY post's images and uploads them to
   Cloudinary. It saves each returned Cloudinary `public_id` in the Sheet,
@@ -85,8 +85,8 @@ Instagram publishing permissions. Set a currently supported Graph API version.
 
 Use **Actions → Publish Instagram carousel → Run workflow** and choose `dev` to
 stage real Cloudinary assets without publishing to Instagram. Choose `prod` to
-publish. The scheduled action runs `prod` automatically on the 15-minute UTC
-cron schedule (`*/15 * * * *`); GitHub may delay scheduled starts. The
+publish. The scheduled action runs `prod` automatically on the 3-minute UTC
+cron schedule (`*/3 * * * *`); GitHub may delay scheduled starts. The
 repository must be on the default branch for the schedule to run.
 
 ## Publishing, failures, and recovery
