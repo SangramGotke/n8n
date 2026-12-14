@@ -71,6 +71,10 @@ jobs:
             echo "### Prepare job result"
             echo "- GitHub job status: \`$JOB_RESULT\`"
             if [ -f pipeline-data/reports/prepare.json ]; then
+              echo "- READY posts found: $(jq -r '.outputs.ready_posts // 0' pipeline-data/reports/prepare.json)"
+              echo "- Posts prepared: $(jq -r '.outputs.prepared_posts // 0' pipeline-data/reports/prepare.json)"
+              echo "- Posts failed: $(jq -r '.outputs.failed_posts // 0' pipeline-data/reports/prepare.json)"
+              echo "- Posts skipped: $(jq -r '.outputs.skipped_posts // 0' pipeline-data/reports/prepare.json)"
               echo "- Detailed inputs, outputs, and per-post events are in the \`prepared-instagram-posts\` artifact."
             else
               echo "- No publisher report was created; the job likely failed before the publisher started."
@@ -132,6 +136,10 @@ jobs:
             echo "### Cloudinary job result"
             echo "- GitHub job status: \`$JOB_RESULT\`"
             if [ -f pipeline-data/reports/upload.json ]; then
+              echo "- Posts prepared: $(jq -r '.outputs.prepared_posts // 0' pipeline-data/reports/upload.json)"
+              echo "- Posts uploaded: $(jq -r '.outputs.uploaded_posts // 0' pipeline-data/reports/upload.json)"
+              echo "- Posts failed: $(jq -r '.outputs.failed_posts // 0' pipeline-data/reports/upload.json)"
+              echo "- Posts skipped: $(jq -r '.outputs.skipped_posts // 0' pipeline-data/reports/upload.json)"
               echo "- Detailed inputs, outputs, and per-image events are in the \`cloudinary-instagram-posts\` artifact."
             else
               echo "- No publisher report was created; the job likely failed before the publisher started."
@@ -205,6 +213,11 @@ jobs:
             echo "### Instagram job result"
             echo "- GitHub job status: \`$JOB_RESULT\`"
             if [ -f pipeline-data/reports/publish.json ]; then
+              echo "- Uploaded posts received: $(jq -r '.outputs.uploaded_posts // 0' pipeline-data/reports/publish.json)"
+              echo "- Posts confirmed published: $(jq -r '.outputs.published_posts // 0' pipeline-data/reports/publish.json)"
+              echo "- Posts failed: $(jq -r '.outputs.failed_posts // 0' pipeline-data/reports/publish.json)"
+              echo "- Posts skipped: $(jq -r '.outputs.skipped_posts // 0' pipeline-data/reports/publish.json)"
+              echo "- Posted assets needing cleanup: $(jq -r '.outputs.cleanup_failed_posts // 0' pipeline-data/reports/publish.json)"
               echo "- Detailed inputs, outputs, and per-post events are in the \`instagram-publish-report\` artifact."
             else
               echo "- No publisher report was created; the job likely failed before the publisher started."

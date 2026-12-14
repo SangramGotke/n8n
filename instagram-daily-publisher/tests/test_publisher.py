@@ -1484,6 +1484,94 @@ class PublisherHelpersTests(unittest.TestCase):
                 [event["event"] for event in publish_report["events"]],
             )
 
+    def test_publish_pipeline_attempts_later_posts_after_one_post_fails(self):
+        with tempfile.TemporaryDirectory() as data_dir:
+            posts = [
+                {"post_id": "101", "status": "uploaded", "images": []},
+                {"post_id": "102", "status": "uploaded", "images": []},
+            ]
+            (Path(data_dir) / "manifest.json").write_text(
+                json.dumps({"version": 2, "posts": posts}),
+                encoding="utf-8",
+            )
+            rows = [
+                {
+                    "post_id": post_id,
+                    "status": "READY",
+                    "caption": f"Caption {post_id}",
+                    "hashtags": "",
+                    "ig_media_id": "",
+                    "last_error": "",
+                    "cloudinary_public_ids": "[]",
+                    "_sheet_row": row_number,
+                }
+                for post_id, row_number in (("101", 2), ("102", 3))
+            ]
+            environment = {
+                "PIPELINE_DATA_DIR": data_dir,
+                "GOOGLE_SERVICE_ACCOUNT_JSON": "{}",
+                "GOOGLE_SHEET_ID": "sheet-id",
+                "GOOGLE_SHEET_TAB": "Posts",
+                "CLOUDINARY_CLOUD_NAME": "cloud",
+                "CLOUDINARY_API_KEY": "key",
+                "CLOUDINARY_API_SECRET": "secret",
+                "INSTAGRAM_USER_ID": "ig-user",
+                "INSTAGRAM_ACCESS_TOKEN": "token",
+            }
+
+            def publish_post(*args, **kwargs):
+                row = args[4]
+                if row["post_id"] == "101":
+                    row["status"] = "NEEDS_REVIEW"
+                    raise RuntimeError("simulated Instagram failure")
+                row["status"] = "POSTED"
+                row["ig_media_id"] = "published-102"
+
+            with (
+                patch.dict(os.environ, environment, clear=True),
+                patch("scripts.publish_instagram.GoogleApis") as google_class,
+                patch("scripts.publish_instagram.Cloudinary"),
+                patch("scripts.publish_instagram.Instagram"),
+                patch(
+                    "scripts.publish_instagram.process_post",
+                    side_effect=publish_post,
+                ) as process_post_mock,
+                patch("scripts.publish_instagram.time.sleep"),
+            ):
+                google_class.return_value.read_sheet_rows.return_value = (
+                    ["post_id", "status"],
+                    rows,
+                )
+                diagnostics = JobDiagnostics("publish", "prod")
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    "Publishing pipeline errors: 101: RuntimeError: "
+                    "simulated Instagram failure",
+                ) as error:
+                    publish_pipeline(diagnostics)
+                diagnostics.finish("failed", error.exception)
+                output_manifest = load_pipeline_manifest()
+
+            attempted_post_ids = [
+                call.args[4]["post_id"] for call in process_post_mock.call_args_list
+            ]
+            self.assertEqual(attempted_post_ids, ["101", "102"])
+            self.assertEqual(
+                [post["status"] for post in output_manifest["posts"]],
+                ["publish_failed", "posted"],
+            )
+            report = json.loads(
+                (Path(data_dir) / "reports" / "publish.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(report["outputs"]["published_posts"], 1)
+            self.assertEqual(report["outputs"]["failed_posts"], 1)
+            self.assertEqual(
+                report["outputs"]["instagram_media_ids"][0]["post_id"],
+                "102",
+            )
+
     def test_publish_pipeline_retries_posted_asset_cleanup_without_new_posts(self):
         with tempfile.TemporaryDirectory() as data_dir:
             with (Path(data_dir) / "manifest.json").open("w", encoding="utf-8") as file:

@@ -24,6 +24,12 @@ The workflow separates the work into dependent jobs:
   status polling has a 180-second deadline that bounds each request and retry
   delay.
 
+Instagram declares both Prepare and Cloudinary as job dependencies, so it does
+not start until Cloudinary has finished and its artifact upload step is complete.
+Its Actions summary reports how many uploaded posts were received, confirmed
+published, failed, or skipped; a successful run with zero eligible posts is a
+no-op, not a publication.
+
 - Manual **dev** runs Prepare and Cloudinary only: it stages every eligible
   READY row, records each public ID, and leaves the Sheet row `READY`. It never
   calls Instagram or deletes assets. Failures are recorded and other eligible
@@ -34,14 +40,18 @@ The workflow separates the work into dependent jobs:
 - Scheduled polls select `prod` mode and attempt every READY Sheet row with a
   matching Drive folder. Failed rows are reported and do not prevent other
   eligible rows from being attempted.
+- Rows marked `NEEDS_REVIEW` are intentionally excluded from automatic runs.
+  Check Instagram and the recorded failure before returning such a row to
+  `READY`, so an uncertain publish is not duplicated.
 
 Transient network and 408/425/429/5xx failures are retried up to four times with
 exponential backoff and jitter for Google APIs and idempotent Cloudinary
 operations. Instagram status reads are retried; Instagram create/publish POSTs
 are not replayed after ambiguous outcomes, to avoid duplicate posts.
 
-Each job emits timestamped structured JSON progress lines and writes a durable
-report under `pipeline-data/reports/`. Prepare and Cloudinary reports travel
+Each job emits timestamped structured JSON progress lines, reports per-stage
+post totals in the Actions summary, and writes a durable report under
+`pipeline-data/reports/`. Prepare and Cloudinary reports travel
 with their existing one-day artifacts; Instagram uploads its report and final
 manifest as `instagram-publish-report`, also retained for one day. A job summary
 shows its GitHub result and points to the report artifact. Reports retain
