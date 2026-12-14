@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 
 from scripts.publish_instagram import (
     Cloudinary,
+    asset_folder_for,
     build_caption,
     build_folder_map,
     column_letter,
@@ -39,13 +40,17 @@ class FakeCloudinary:
     def __init__(self, fail_filename=None):
         self.deleted = []
         self.uploaded = []
+        self.moved = []
         self.fail_filename = fail_filename
 
-    def upload(self, content, filename, public_id):
+    def upload(self, content, filename, public_id, asset_folder):
         if filename == self.fail_filename:
             raise RuntimeError("simulated Cloudinary outage")
-        self.uploaded.append((content, filename, public_id))
+        self.uploaded.append((content, filename, public_id, asset_folder))
         return public_id
+
+    def move_to_asset_folder(self, public_id, asset_folder):
+        self.moved.append((public_id, asset_folder))
 
     def delivery_url(self, public_id):
         return f"https://cloudinary.example/{public_id}.jpg"
@@ -109,7 +114,12 @@ class PublisherHelpersTests(unittest.TestCase):
         response.json.return_value = {"public_id": "ig-posts/123/image-id"}
         with patch("requests.post", return_value=response) as post:
             cloudinary = Cloudinary("cloud", "key", "secret")
-            public_id = cloudinary.upload(b"image-bytes", "image.jpg", "ig-posts/123/image-id")
+            public_id = cloudinary.upload(
+                b"image-bytes",
+                "image.jpg",
+                "ig-posts/123/image-id",
+                "instagram/123 - Caption",
+            )
 
         self.assertEqual(public_id, "ig-posts/123/image-id")
         _, kwargs = post.call_args
@@ -118,12 +128,57 @@ class PublisherHelpersTests(unittest.TestCase):
             kwargs["data"],
             {
                 "public_id": "ig-posts/123/image-id",
+                "asset_folder": "instagram/123 - Caption",
                 "overwrite": "true",
                 "unique_filename": "false",
             },
         )
         self.assertNotIn("signature", kwargs["data"])
         self.assertNotIn("timestamp", kwargs["data"])
+
+    def test_cloudinary_move_uses_explicit_with_signed_asset_folder(self):
+        response = Mock(ok=True)
+        with patch("requests.post", return_value=response) as post:
+            cloudinary = Cloudinary("cloud", "key", "secret")
+            cloudinary.move_to_asset_folder(
+                "ig-posts/123/image-id",
+                "instagram/123 - Caption",
+            )
+
+        args, kwargs = post.call_args
+        self.assertEqual(
+            args[0],
+            "https://api.cloudinary.com/v1_1/cloud/image/explicit",
+        )
+        self.assertEqual(kwargs["data"]["public_id"], "ig-posts/123/image-id")
+        self.assertEqual(kwargs["data"]["type"], "upload")
+        self.assertEqual(kwargs["data"]["asset_folder"], "instagram/123 - Caption")
+        self.assertEqual(kwargs["data"]["api_key"], "key")
+        self.assertEqual(
+            kwargs["data"]["signature"],
+            cloudinary._signature(
+                {
+                    "public_id": "ig-posts/123/image-id",
+                    "type": "upload",
+                    "asset_folder": "instagram/123 - Caption",
+                }
+            ),
+        )
+
+    def test_asset_folder_uses_post_id_and_sanitized_caption_first_line(self):
+        self.assertEqual(
+            asset_folder_for(
+                {
+                    "post_id": "123",
+                    "caption": "#Breaking News: Today/Weather?\nSecond line",
+                }
+            ),
+            "instagram/123 - Breaking-News-Today-Weather",
+        )
+        self.assertEqual(
+            asset_folder_for({"post_id": "123", "caption": "🔥\nBody"}),
+            "instagram/123 - post-123",
+        )
 
     def test_post_id_must_be_numeric(self):
         with self.assertRaisesRegex(ValueError, "Invalid post_id"):
@@ -277,6 +332,10 @@ class PublisherHelpersTests(unittest.TestCase):
 
         self.assertEqual(len(cloudinary.uploaded), 1)
         self.assertEqual(cloudinary.uploaded[0][2], public_id_for("123", "two"))
+        self.assertEqual(
+            cloudinary.moved,
+            [(public_id_for("123", "one"), "instagram/123 - Caption")],
+        )
         self.assertEqual(row["status"], "READY")
 
     def test_dev_failure_retains_saved_assets_and_ready_status(self):
@@ -332,6 +391,8 @@ class PublisherHelpersTests(unittest.TestCase):
 
         self.assertEqual(len(cloudinary.uploaded), 1)
         self.assertEqual(cloudinary.uploaded[0][2], public_id_for("123", "two"))
+        self.assertEqual(cloudinary.uploaded[0][3], "instagram/123 - Caption")
+        self.assertEqual(cloudinary.moved, [(staged_id, "instagram/123 - Caption")])
         self.assertEqual(instagram.children[0], "one.jpg")
         self.assertEqual(row["status"], "POSTED")
 

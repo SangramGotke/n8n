@@ -88,6 +88,14 @@ def public_id_for(post_id, file_id):
     return f"ig-posts/{validate_post_id(post_id)}/{file_id}"
 
 
+def asset_folder_for(row):
+    post_id = validate_post_id(row["post_id"])
+    title = row.get("caption", "").splitlines()[0].strip()
+    title = re.sub(r"[^\w.-]+", "-", title, flags=re.UNICODE).strip(" .-_")
+    title = title[:150].rstrip(" .-_") or f"post-{post_id}"
+    return f"instagram/{post_id} - {title}"
+
+
 def ensure_success(response, operation):
     if response.ok:
         return
@@ -220,11 +228,12 @@ class Cloudinary:
         )
         return hashlib.sha1(f"{signed_values}{self.api_secret}".encode("utf-8")).hexdigest()
 
-    def upload(self, content, filename, public_id):
+    def upload(self, content, filename, public_id, asset_folder):
         import requests
 
         params = {
             "public_id": public_id,
+            "asset_folder": asset_folder,
             "overwrite": "true",
             "unique_filename": "false",
         }
@@ -242,6 +251,24 @@ class Cloudinary:
         if not returned_public_id:
             raise RuntimeError(f"Cloudinary returned no public ID for {filename}.")
         return returned_public_id
+
+    def move_to_asset_folder(self, public_id, asset_folder):
+        import requests
+
+        params = {
+            "public_id": public_id,
+            "type": "upload",
+            "asset_folder": asset_folder,
+        }
+        data = {
+            **params,
+            "api_key": self.api_key,
+            "timestamp": str(int(time.time())),
+            "signature": self._signature(params),
+        }
+        url = f"{CLOUDINARY_API}/{quote(self.cloud_name, safe='')}/image/explicit"
+        response = requests.post(url, data=data, timeout=60)
+        ensure_success(response, f"Move Cloudinary image {public_id} to asset folder")
 
     def delivery_url(self, public_id):
         cloud_name = quote(self.cloud_name, safe="")
@@ -458,13 +485,17 @@ def stage_post(google, cloudinary, headers, row, drive_files):
         validate_post_id(post_id)
         images = validate_images(drive_files, post_id)
         build_caption(row["caption"], row["hashtags"])
+        asset_folder = asset_folder_for(row)
         public_ids, expected_ids = staged_public_ids(row, images)
+
+        for public_id in public_ids:
+            cloudinary.move_to_asset_folder(public_id, asset_folder)
 
         for index in range(len(public_ids), len(images)):
             image = images[index]
             content = google.download_drive_file(image["id"])
             returned_public_id = cloudinary.upload(
-                content, image["name"], expected_ids[index]
+                content, image["name"], expected_ids[index], asset_folder
             )
             public_ids.append(returned_public_id)
             google.update_row(
@@ -510,6 +541,7 @@ def process_post(google, cloudinary, instagram, headers, row, drive_files):
         validate_post_id(post_id)
         images = validate_images(drive_files, post_id)
         caption = build_caption(row["caption"], row["hashtags"])
+        asset_folder = asset_folder_for(row)
         public_ids, expected_ids = staged_public_ids(row, images)
         set_status(
             google,
@@ -520,6 +552,9 @@ def process_post(google, cloudinary, instagram, headers, row, drive_files):
             last_error="",
         )
 
+        for public_id in public_ids:
+            cloudinary.move_to_asset_folder(public_id, asset_folder)
+
         image_urls = []
         for index, image in enumerate(images):
             if index < len(public_ids):
@@ -527,7 +562,7 @@ def process_post(google, cloudinary, instagram, headers, row, drive_files):
             else:
                 content = google.download_drive_file(image["id"])
                 returned_public_id = cloudinary.upload(
-                    content, image["name"], expected_ids[index]
+                    content, image["name"], expected_ids[index], asset_folder
                 )
                 public_ids.append(returned_public_id)
                 google.update_row(

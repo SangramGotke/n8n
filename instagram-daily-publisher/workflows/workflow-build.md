@@ -18,4 +18,8 @@ Configure the repository variables and secrets listed in the root
 [README](../README.md). A Sheet `post_id` must be numeric and maps to the
 leading digits in a Drive folder named `<post_id> - <Topic Title>`. Keep the
 Sheet's `cloudinary_public_ids` field unchanged; it stores a JSON array in image
-order. No n8n or Make.com scenario is used.
+order. In Cloudinary Dynamic Folder mode, each post uses the stable folder
+`instagram/<post_id> - <sanitized caption first line>`. Previously staged assets
+whose IDs are saved in the Sheet are moved into that folder before reuse; their
+public IDs and delivery URLs remain unchanged. No n8n or Make.com scenario is
+used.

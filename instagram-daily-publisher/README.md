@@ -38,6 +38,19 @@ a JSON array of Cloudinary public IDs in Drive image order. Do not edit it. Dev
 mode writes each returned ID immediately, so interrupted staging resumes from
 the saved assets. Prod also writes IDs for any assets it must upload itself.
 
+## Cloudinary folder layout
+
+Uploads are placed in the Cloudinary Dynamic Folder path
+`instagram/<post_id> - <caption first line>`. The caption's first line is
+sanitized for Cloudinary's folder-name restrictions; the numeric ID keeps names
+unique. One stable folder is reused for that post across dev, prod, and retries.
+
+The upload sets Cloudinary's `asset_folder` separately from the asset's
+`public_id`. The `public_id` stays stable for Instagram delivery and for the
+Sheet reference; moving a Dynamic Folder asset does not change its delivery URL.
+Existing Cloudinary IDs tracked in the Sheet are moved into the computed folder
+before reuse. Untracked assets already at Cloudinary Home are left untouched.
+
 ## GitHub configuration
 
 In the repository's **Settings → Secrets and variables → Actions**, add:
