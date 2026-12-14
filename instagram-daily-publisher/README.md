@@ -34,12 +34,24 @@ Production is split into dependent GitHub Actions jobs:
 2. **Cloudinary:** upload each compressed image serially into the post's
    Cloudinary Dynamic Folder, saving each stable public ID to the Sheet as soon
    as Cloudinary confirms it. Verify the generated public HTTPS JPEG URL returns
-   JPEG data before allowing publication. The Sheet stores public IDs, not
-   image URLs; delivery URLs are generated from those IDs.
+   JPEG data before allowing publication. Before any Cloudinary upload for a
+   post, validate every transferred file is inside the artifact directory and
+   matches its recorded byte size and SHA-256 checksum; missing or changed
+   files fail that post before upload. The Sheet stores public IDs, not image
+   URLs; delivery URLs are generated from those IDs.
 3. **Instagram (prod only):** wait 7 seconds after the upload job, reread the
    current Sheet row, use its caption and hashtags, create and poll the carousel
    containers, then publish. Only a confirmed Instagram media ID causes the row
-   to become `POSTED`. Dev ends after Cloudinary and keeps rows `READY`.
+   to become `POSTED`. Container readiness polling has a bounded 180-second
+   deadline, including its retry/backoff delays. Dev ends after Cloudinary and
+   keeps rows `READY`.
+
+Each GitHub Actions job has a 60-minute maximum runtime. Application API calls
+have per-request timeouts and transient operations are retried up to four times;
+Instagram status polling stops at its 180-second deadline. GitHub may still
+cancel a job or fail to upload an artifact after a runner-level failure, so
+review the Actions log if the job summary says its diagnostic artifact was not
+created.
 
 Google and idempotent Cloudinary operations retry transient network, HTTP 408,
 425, 429, and 5xx failures up to four attempts with exponential backoff and

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import tempfile
@@ -8,6 +9,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from PIL import Image
+from requests.exceptions import Timeout
 
 from scripts.publish_instagram import (
     Cloudinary,
@@ -27,9 +29,11 @@ from scripts.publish_instagram import (
     public_id_for,
     publish_pipeline,
     request_with_retry,
+    resolve_pipeline_artifact_path,
     stage_post,
     upload_pipeline,
     validate_images,
+    validate_prepared_artifacts,
     validate_post_id,
 )
 
@@ -121,6 +125,57 @@ class PublisherHelpersTests(unittest.TestCase):
         self.assertIs(response, success)
         self.assertEqual(send.call_count, 2)
 
+    def test_request_with_retry_caps_retries_and_obeys_retry_after(self):
+        unavailable = Mock(status_code=429, headers={"Retry-After": "60"})
+        success = Mock(status_code=200)
+        send = Mock(side_effect=[unavailable, success])
+
+        with (
+            patch("scripts.publish_instagram.time.sleep") as sleep,
+            patch("scripts.publish_instagram.random.uniform", return_value=0),
+        ):
+            response = request_with_retry(send, "test rate-limited request")
+
+        self.assertIs(response, success)
+        self.assertEqual(send.call_count, 2)
+        sleep.assert_called_once_with(30)
+
+    def test_request_with_retry_stops_after_timeout_attempt_limit(self):
+        send = Mock(side_effect=Timeout("simulated network timeout"))
+        with (
+            patch("scripts.publish_instagram.time.sleep"),
+            patch("scripts.publish_instagram.random.uniform", return_value=0),
+        ):
+            with self.assertRaisesRegex(Timeout, "simulated network timeout"):
+                request_with_retry(send, "test timeout", max_attempts=3)
+
+        self.assertEqual(send.call_count, 3)
+
+    def test_request_with_retry_does_not_start_or_backoff_past_deadline(self):
+        send = Mock(return_value=Mock(status_code=503, headers={}))
+        with patch("scripts.publish_instagram.time.monotonic", return_value=10):
+            with self.assertRaisesRegex(TimeoutError, "request deadline"):
+                request_with_retry(send, "expired request", deadline=9)
+        send.assert_not_called()
+
+        send = Mock(return_value=Mock(status_code=503, headers={}))
+        clock = [0.0]
+        with (
+            patch(
+                "scripts.publish_instagram.time.monotonic",
+                side_effect=lambda: clock[0],
+            ),
+            patch("scripts.publish_instagram.random.uniform", return_value=0),
+            patch(
+                "scripts.publish_instagram.time.sleep",
+                side_effect=lambda delay: clock.__setitem__(0, clock[0] + delay),
+            ) as sleep,
+        ):
+            with self.assertRaisesRegex(TimeoutError, "before retry"):
+                request_with_retry(send, "bounded retry", deadline=1)
+        send.assert_called_once()
+        sleep.assert_not_called()
+
     def test_job_diagnostics_redact_secrets_and_write_action_summary(self):
         with tempfile.TemporaryDirectory() as data_dir:
             summary_path = Path(data_dir) / "summary.md"
@@ -194,6 +249,24 @@ class PublisherHelpersTests(unittest.TestCase):
                 report["error"]["message"], "simulated preparation failure"
             )
             self.assertEqual(report["events"][-1]["event"], "job_finished")
+
+    def test_missing_handoff_manifest_still_creates_upload_report(self):
+        with tempfile.TemporaryDirectory() as data_dir:
+            environment = {
+                "PIPELINE_DATA_DIR": data_dir,
+                "GITHUB_STEP_SUMMARY": str(Path(data_dir) / "summary.md"),
+            }
+            with patch.dict(os.environ, environment, clear=True):
+                with self.assertRaises(FileNotFoundError):
+                    main("prod", "upload")
+
+            report = json.loads(
+                (Path(data_dir) / "reports" / "upload.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(report["status"], "failed")
+            self.assertIn("manifest.json", report["error"]["message"])
 
     def test_build_caption_formats_hashtags(self):
         self.assertEqual(
@@ -362,6 +435,76 @@ class PublisherHelpersTests(unittest.TestCase):
                     poll_events[0]["container_id"], "child-container"
                 )
                 self.assertEqual(poll_events[0]["status_code"], "FINISHED")
+
+    def test_instagram_container_poll_deadline_bounds_the_final_wait(self):
+        clock = [0.0]
+        instagram = Instagram.__new__(Instagram)
+
+        def delayed_processing(*args, **kwargs):
+            clock[0] = 179.0
+            return {"status_code": "IN_PROGRESS", "status": "Still processing"}
+
+        instagram._request = Mock(side_effect=delayed_processing)
+        with tempfile.TemporaryDirectory() as data_dir:
+            with patch.dict(
+                os.environ,
+                {"PIPELINE_DATA_DIR": data_dir},
+                clear=True,
+            ):
+                diagnostics = JobDiagnostics("publish", "prod")
+                instagram.diagnostics = diagnostics
+                with (
+                    patch(
+                        "scripts.publish_instagram.time.monotonic",
+                        side_effect=lambda: clock[0],
+                    ),
+                    patch(
+                        "scripts.publish_instagram.time.sleep",
+                        side_effect=lambda delay: clock.__setitem__(
+                            0, clock[0] + delay
+                        ),
+                    ) as sleep,
+                ):
+                    with self.assertRaisesRegex(
+                        TimeoutError, "not ready within 180 seconds"
+                    ) as error:
+                        instagram.wait_until_ready("slow-container")
+                    diagnostics.finish("failed", error.exception)
+
+                sleep.assert_called_once_with(1)
+                self.assertEqual(
+                    instagram._request.call_args.kwargs["deadline"],
+                    180,
+                )
+                timeout_events = [
+                    event
+                    for event in diagnostics.report["events"]
+                    if event["event"] == "instagram_container_status_timeout"
+                ]
+                self.assertEqual(timeout_events[0]["last_status"], "IN_PROGRESS")
+
+    def test_instagram_status_request_timeout_uses_remaining_deadline(self):
+        response = Mock(ok=True, status_code=200)
+        response.json.return_value = {"status_code": "FINISHED"}
+        session = Mock()
+        session.request.return_value = response
+        with patch("requests.Session", return_value=session):
+            instagram = Instagram("user-id", "token", "v27.0")
+
+        with patch("scripts.publish_instagram.time.monotonic", return_value=100):
+            result = instagram._request(
+                "GET",
+                "container-id",
+                "Check container",
+                deadline=120,
+            )
+
+        self.assertEqual(result["status_code"], "FINISHED")
+        timeout = session.request.call_args.kwargs["timeout"]
+        self.assertEqual(len(timeout), 2)
+        self.assertGreater(timeout[0], 0)
+        self.assertGreater(timeout[1], 0)
+        self.assertLessEqual(sum(timeout), 20)
 
     def test_asset_folder_uses_post_id_and_sanitized_caption_first_line(self):
         self.assertEqual(
@@ -735,8 +878,141 @@ class PublisherHelpersTests(unittest.TestCase):
                     prepare_pipeline()
 
                 self.assertEqual(
-                    load_pipeline_manifest(), {"version": 1, "posts": []}
+                    load_pipeline_manifest(), {"version": 2, "posts": []}
                 )
+
+    def test_pipeline_manifest_rejects_wrong_version_and_invalid_post_shape(self):
+        with tempfile.TemporaryDirectory() as data_dir:
+            with patch.dict(
+                os.environ,
+                {"PIPELINE_DATA_DIR": data_dir},
+                clear=True,
+            ):
+                manifest_path = Path(data_dir) / "manifest.json"
+                for content in (
+                    {"version": 1, "posts": []},
+                    {"version": 2, "posts": [None]},
+                    {"version": 2, "posts": [{"post_id": "123"}]},
+                ):
+                    with manifest_path.open("w", encoding="utf-8") as file:
+                        json.dump(content, file)
+                    with self.assertRaises(ValueError):
+                        load_pipeline_manifest()
+
+    def test_prepared_artifact_path_and_checksum_validation(self):
+        with tempfile.TemporaryDirectory() as data_dir:
+            image_data = b"prepared-image"
+            image_path = Path(data_dir) / "images" / "post-123" / "image.jpg"
+            image_path.parent.mkdir(parents=True)
+            image_path.write_bytes(image_data)
+            image = {
+                "id": "drive-file",
+                "artifact_path": "images/post-123/image.jpg",
+                "compressed_bytes": len(image_data),
+                "sha256": hashlib.sha256(image_data).hexdigest(),
+            }
+            with patch.dict(
+                os.environ,
+                {"PIPELINE_DATA_DIR": data_dir},
+                clear=True,
+            ):
+                self.assertEqual(
+                    validate_prepared_artifacts([image], "123")["drive-file"],
+                    image_path.resolve(),
+                )
+                with self.assertRaisesRegex(ValueError, "escapes"):
+                    resolve_pipeline_artifact_path(
+                        os.path.join("..", "outside.jpg")
+                    )
+                with self.assertRaisesRegex(FileNotFoundError, "missing"):
+                    resolve_pipeline_artifact_path("images/missing.jpg")
+
+                with self.assertRaisesRegex(ValueError, "SHA-256"):
+                    validate_prepared_artifacts(
+                        [{**image, "sha256": "0" * 64}], "123"
+                    )
+                with self.assertRaisesRegex(ValueError, "byte count"):
+                    validate_prepared_artifacts(
+                        [{**image, "compressed_bytes": len(image_data) + 1}],
+                        "123",
+                    )
+
+    def test_upload_preflights_every_artifact_before_cloudinary_side_effects(self):
+        image_bytes = b"first-compressed-image"
+        image2_bytes = b"second-compressed-image"
+        with tempfile.TemporaryDirectory() as data_dir:
+            image_path = Path(data_dir) / "image-1.jpg"
+            image_path.write_bytes(image_bytes)
+            post = {
+                "post_id": "123",
+                "status": "prepared",
+                "images": [
+                    {
+                        "id": "file-a",
+                        "name": "01.jpg",
+                        "mimeType": "image/jpeg",
+                        "artifact_path": "image-1.jpg",
+                        "compressed_bytes": len(image_bytes),
+                        "sha256": hashlib.sha256(image_bytes).hexdigest(),
+                    },
+                    {
+                        "id": "file-b",
+                        "name": "02.jpg",
+                        "mimeType": "image/jpeg",
+                        "artifact_path": "image-2.jpg",
+                        "compressed_bytes": len(image2_bytes),
+                        "sha256": hashlib.sha256(image2_bytes).hexdigest(),
+                    },
+                ],
+            }
+            with (Path(data_dir) / "manifest.json").open("w", encoding="utf-8") as file:
+                json.dump({"version": 2, "posts": [post]}, file)
+            row = {
+                "post_id": "123",
+                "status": "READY",
+                "caption": "Caption",
+                "hashtags": "",
+                "cloudinary_public_ids": "",
+                "_sheet_row": 2,
+            }
+            environment = {
+                "PIPELINE_DATA_DIR": data_dir,
+                "GOOGLE_SERVICE_ACCOUNT_JSON": "{}",
+                "GOOGLE_SHEET_ID": "sheet-id",
+                "GOOGLE_SHEET_TAB": "Posts",
+                "CLOUDINARY_CLOUD_NAME": "cloud",
+                "CLOUDINARY_API_KEY": "key",
+                "CLOUDINARY_API_SECRET": "secret",
+            }
+            with (
+                patch.dict(os.environ, environment, clear=True),
+                patch("scripts.publish_instagram.GoogleApis") as google_class,
+                patch("scripts.publish_instagram.Cloudinary") as cloudinary_class,
+            ):
+                google_class.return_value.read_sheet_rows.return_value = (
+                    ["post_id", "status", "caption", "hashtags", "cloudinary_public_ids"],
+                    [row],
+                )
+                diagnostics = JobDiagnostics("upload", "prod")
+                with self.assertRaisesRegex(RuntimeError, "upload failed") as error:
+                    upload_pipeline(diagnostics)
+                diagnostics.finish("failed", error.exception)
+
+            cloudinary_class.return_value.upload.assert_not_called()
+            self.assertEqual(row["status"], "READY")
+            report = json.loads(
+                (Path(data_dir) / "reports" / "upload.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(report["outputs"]["failed_posts"], 1)
+            self.assertEqual(report["outputs"]["image_count"], 0)
+            self.assertTrue(
+                any(
+                    "image-2.jpg" in event.get("error", "")
+                    for event in report["events"]
+                )
+            )
 
     def test_prepare_report_keeps_successes_and_partial_failure_details(self):
         source = BytesIO()
@@ -820,6 +1096,98 @@ class PublisherHelpersTests(unittest.TestCase):
             )
             self.assertEqual(report["status"], "failed")
 
+    def test_prepare_to_cloudinary_artifact_handoff_round_trips_with_checksums(self):
+        source = BytesIO()
+        Image.new("RGB", (240, 160), "teal").save(source, format="PNG")
+        image_bytes = source.getvalue()
+        row = {
+            "post_id": "123",
+            "status": "READY",
+            "caption": "Caption",
+            "hashtags": "#tag",
+            "ig_media_id": "",
+            "last_error": "",
+            "cloudinary_public_ids": "",
+            "_sheet_row": 2,
+        }
+        folder = {
+            "id": "post-folder",
+            "name": "123 - Topic",
+            "mimeType": "application/vnd.google-apps.folder",
+        }
+        images = [
+            {"id": "file-a", "name": "01.png", "mimeType": "image/png"},
+            {"id": "file-b", "name": "02.png", "mimeType": "image/png"},
+        ]
+        environment = {
+            "PIPELINE_DATA_DIR": "",
+            "GOOGLE_SERVICE_ACCOUNT_JSON": "{}",
+            "GOOGLE_DRIVE_PARENT_FOLDER_ID": "parent",
+            "GOOGLE_SHEET_ID": "sheet",
+            "GOOGLE_SHEET_TAB": "Posts",
+            "CLOUDINARY_CLOUD_NAME": "cloud",
+            "CLOUDINARY_API_KEY": "key",
+            "CLOUDINARY_API_SECRET": "secret",
+        }
+        expected_ids = [
+            public_id_for("123", "file-a"),
+            public_id_for("123", "file-b"),
+        ]
+
+        with tempfile.TemporaryDirectory() as data_dir:
+            environment["PIPELINE_DATA_DIR"] = data_dir
+            with (
+                patch.dict(os.environ, environment, clear=True),
+                patch("scripts.publish_instagram.GoogleApis") as google_class,
+                patch("scripts.publish_instagram.Cloudinary") as cloudinary_class,
+            ):
+                google = google_class.return_value
+                google.read_sheet_rows.return_value = (
+                    [
+                        "post_id",
+                        "status",
+                        "caption",
+                        "hashtags",
+                        "ig_media_id",
+                        "last_error",
+                        "cloudinary_public_ids",
+                    ],
+                    [row],
+                )
+                google.list_children.side_effect = [[folder], images]
+                google.download_drive_file.return_value = image_bytes
+                cloudinary = cloudinary_class.return_value
+                cloudinary.upload.side_effect = expected_ids
+                cloudinary.last_upload_http_status = 200
+                cloudinary.verify_delivery_url.return_value = {
+                    "http_status": 200,
+                    "content_type": "image/jpeg",
+                    "jpeg_signature_bytes_read": 3,
+                }
+
+                prepare_diagnostics = JobDiagnostics("prepare", "prod")
+                prepare_pipeline(prepare_diagnostics)
+                prepare_diagnostics.finish("succeeded")
+
+                handoff_manifest = load_pipeline_manifest()
+                self.assertEqual(handoff_manifest["version"], 2)
+                for image in handoff_manifest["posts"][0]["images"]:
+                    artifact = resolve_pipeline_artifact_path(
+                        image["artifact_path"]
+                    )
+                    self.assertEqual(artifact.stat().st_size, image["compressed_bytes"])
+
+                upload_diagnostics = JobDiagnostics("upload", "prod")
+                upload_pipeline(upload_diagnostics)
+                upload_diagnostics.finish("succeeded")
+
+            final_manifest = json.loads(
+                (Path(data_dir) / "manifest.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(final_manifest["posts"][0]["status"], "uploaded")
+            self.assertEqual(final_manifest["posts"][0]["public_ids"], expected_ids)
+            self.assertEqual(cloudinary.upload.call_count, 2)
+
     def test_upload_pipeline_records_ids_and_verifies_delivery_urls(self):
         with tempfile.TemporaryDirectory() as data_dir:
             image_path = Path(data_dir) / "image.jpg"
@@ -836,6 +1204,9 @@ class PublisherHelpersTests(unittest.TestCase):
                         "mimeType": "image/png",
                         "artifact_path": "image.jpg",
                         "compressed_bytes": len(b"compressed-jpeg"),
+                        "sha256": hashlib.sha256(
+                            b"compressed-jpeg"
+                        ).hexdigest(),
                     },
                     {
                         "id": "file-b",
@@ -843,10 +1214,13 @@ class PublisherHelpersTests(unittest.TestCase):
                         "mimeType": "image/png",
                         "artifact_path": "image-2.jpg",
                         "compressed_bytes": len(b"compressed-jpeg-2"),
+                        "sha256": hashlib.sha256(
+                            b"compressed-jpeg-2"
+                        ).hexdigest(),
                     },
                 ],
             }
-            manifest = {"version": 1, "posts": [post]}
+            manifest = {"version": 2, "posts": [post]}
             with (Path(data_dir) / "manifest.json").open("w", encoding="utf-8") as file:
                 json.dump(manifest, file)
             row = {
@@ -931,6 +1305,10 @@ class PublisherHelpersTests(unittest.TestCase):
                         "name": f"{index:02}.png",
                         "mimeType": "image/png",
                         "artifact_path": artifact_path,
+                        "compressed_bytes": len(b"compressed-jpeg"),
+                        "sha256": hashlib.sha256(
+                            b"compressed-jpeg"
+                        ).hexdigest(),
                     }
                     for index, (file_id, artifact_path) in enumerate(
                         (("file-a", "image.jpg"), ("file-b", "image-2.jpg")),
@@ -939,7 +1317,7 @@ class PublisherHelpersTests(unittest.TestCase):
                 ],
             }
             with (Path(data_dir) / "manifest.json").open("w", encoding="utf-8") as file:
-                json.dump({"version": 1, "posts": [post]}, file)
+                json.dump({"version": 2, "posts": [post]}, file)
             row = {
                 "post_id": "123",
                 "status": "READY",
@@ -1019,7 +1397,7 @@ class PublisherHelpersTests(unittest.TestCase):
                 ],
             }
             with (Path(data_dir) / "manifest.json").open("w", encoding="utf-8") as file:
-                json.dump({"version": 1, "posts": [post]}, file)
+                json.dump({"version": 2, "posts": [post]}, file)
             row = {
                 "post_id": "123",
                 "status": "READY",
@@ -1109,7 +1487,7 @@ class PublisherHelpersTests(unittest.TestCase):
     def test_publish_pipeline_retries_posted_asset_cleanup_without_new_posts(self):
         with tempfile.TemporaryDirectory() as data_dir:
             with (Path(data_dir) / "manifest.json").open("w", encoding="utf-8") as file:
-                json.dump({"version": 1, "posts": []}, file)
+                json.dump({"version": 2, "posts": []}, file)
             row = {
                 "post_id": "123",
                 "status": "POSTED",
@@ -1167,7 +1545,7 @@ class PublisherHelpersTests(unittest.TestCase):
                     ],
                 }
                 with (Path(data_dir) / "manifest.json").open("w", encoding="utf-8") as file:
-                    json.dump({"version": 1, "posts": [post]}, file)
+                    json.dump({"version": 2, "posts": [post]}, file)
                 row = {
                     "post_id": "123",
                     "status": "READY",

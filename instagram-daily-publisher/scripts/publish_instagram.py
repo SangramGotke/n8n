@@ -35,6 +35,7 @@ ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
 MAX_IMAGE_DIMENSION = 1440
 MAX_IMAGE_PIXELS = 50_000_000
 JPEG_QUALITY = 85
+PIPELINE_MANIFEST_VERSION = 2
 
 
 SECRET_ENVIRONMENT_VARIABLES = (
@@ -371,7 +372,7 @@ def ensure_success(response, operation):
     raise RuntimeError(f"{operation} failed (HTTP {response.status_code}): {details}")
 
 
-def request_with_retry(send, operation, max_attempts=4):
+def request_with_retry(send, operation, max_attempts=4, deadline=None):
     def retry_delay(attempt, response=None):
         delay = min(2 ** (attempt - 1), 8)
         if response is not None:
@@ -383,6 +384,8 @@ def request_with_retry(send, operation, max_attempts=4):
         return delay + random.uniform(0, 0.25)
 
     for attempt in range(1, max_attempts + 1):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError(f"{operation} exceeded its request deadline.")
         try:
             response = send()
         except requests.RequestException as error:
@@ -406,6 +409,12 @@ def request_with_retry(send, operation, max_attempts=4):
                 f"{attempt}/{max_attempts}; retrying in {delay:.1f}s.",
                 file=sys.stderr,
             )
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= delay:
+                raise TimeoutError(
+                    f"{operation} exceeded its request deadline before retry."
+                )
         time.sleep(delay)
 
 
@@ -662,16 +671,25 @@ class Instagram:
         self.api_root = f"{INSTAGRAM_API}/{quote(api_version, safe='')}"
         self.diagnostics = None
 
-    def _request(self, method, path, operation, data=None, params=None):
-        send = lambda: self.session.request(
-            method,
-            f"{self.api_root}/{path}",
-            data=data,
-            params=params,
-            timeout=60,
-        )
+    def _request(self, method, path, operation, data=None, params=None, deadline=None):
+        def send():
+            timeout = 60
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"{operation} exceeded its request deadline.")
+                bounded_timeout = max(0.01, min(15, remaining / 3))
+                timeout = (bounded_timeout, bounded_timeout)
+            return self.session.request(
+                method,
+                f"{self.api_root}/{path}",
+                data=data,
+                params=params,
+                timeout=timeout,
+            )
+
         response = (
-            request_with_retry(send, operation)
+            request_with_retry(send, operation, deadline=deadline)
             if method.upper() == "GET"
             else send()
         )
@@ -707,14 +725,30 @@ class Instagram:
 
     def wait_until_ready(self, container_id):
         deadline = time.monotonic() + 180
+        last_status = None
         while time.monotonic() < deadline:
-            result = self._request(
-                "GET",
-                quote(container_id, safe=""),
-                "Check Instagram container status",
-                params={"fields": "status_code,status"},
-            )
+            try:
+                result = self._request(
+                    "GET",
+                    quote(container_id, safe=""),
+                    "Check Instagram container status",
+                    params={"fields": "status_code,status"},
+                    deadline=deadline,
+                )
+            except (requests.RequestException, TimeoutError) as error:
+                if self.diagnostics:
+                    self.diagnostics.record(
+                        "instagram_container_status_timeout",
+                        container_id=container_id,
+                        timeout_seconds=180,
+                        error=f"{type(error).__name__}: {error}",
+                    )
+                raise TimeoutError(
+                    f"Instagram container {container_id} status was not confirmed "
+                    "within 180 seconds."
+                ) from error
             status = result.get("status_code")
+            last_status = status
             if self.diagnostics:
                 self.diagnostics.record(
                     "instagram_container_status",
@@ -733,8 +767,19 @@ class Instagram:
                 raise RuntimeError(
                     f"Instagram returned unexpected container status {status!r}."
                 )
-            time.sleep(5)
-        raise TimeoutError(f"Instagram container {container_id} was not ready in 180 seconds.")
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(5, remaining))
+        if self.diagnostics:
+            self.diagnostics.record(
+                "instagram_container_status_timeout",
+                container_id=container_id,
+                timeout_seconds=180,
+                last_status=last_status,
+            )
+        raise TimeoutError(
+            f"Instagram container {container_id} was not ready within 180 seconds."
+        )
 
     def create_carousel(self, children, caption):
         result = self._request(
@@ -1187,9 +1232,96 @@ def load_pipeline_manifest():
     manifest_path = pipeline_data_dir() / "manifest.json"
     with manifest_path.open(encoding="utf-8") as source:
         manifest = json.load(source)
-    if manifest.get("version") != 1 or not isinstance(manifest.get("posts"), list):
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("version") != PIPELINE_MANIFEST_VERSION
+        or not isinstance(manifest.get("posts"), list)
+    ):
         raise ValueError(f"Invalid publishing manifest at {manifest_path}.")
+    for index, post in enumerate(manifest["posts"]):
+        if (
+            not isinstance(post, dict)
+            or not isinstance(post.get("post_id"), str)
+            or not isinstance(post.get("status"), str)
+            or not isinstance(post.get("images", []), list)
+        ):
+            raise ValueError(
+                f"Invalid post entry {index + 1} in publishing manifest "
+                f"{manifest_path}."
+            )
     return manifest
+
+
+def resolve_pipeline_artifact_path(relative_path):
+    if not isinstance(relative_path, str) or not relative_path.strip():
+        raise ValueError("Prepared image manifest contains an empty artifact path.")
+    root = pipeline_data_dir().resolve()
+    path = (root / relative_path).resolve()
+    if not path.is_relative_to(root):
+        raise ValueError(
+            f"Prepared image artifact path escapes the pipeline directory: "
+            f"{relative_path!r}."
+        )
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"Prepared image artifact is missing: {relative_path!r}."
+        )
+    return path
+
+
+def validate_prepared_artifacts(images, post_id):
+    paths = {}
+    seen_file_ids = set()
+    for image in images:
+        file_id = image.get("id")
+        if not isinstance(file_id, str) or not file_id:
+            raise ValueError(
+                f"Prepared image for post {post_id} has no valid Drive file ID."
+            )
+        if file_id in seen_file_ids:
+            raise ValueError(
+                f"Prepared image manifest for post {post_id} contains duplicate "
+                f"Drive file ID {file_id!r}."
+            )
+        seen_file_ids.add(file_id)
+
+        image_path = resolve_pipeline_artifact_path(image.get("artifact_path"))
+        expected_size = image.get("compressed_bytes")
+        if (
+            not isinstance(expected_size, int)
+            or isinstance(expected_size, bool)
+            or expected_size <= 0
+        ):
+            raise ValueError(
+                f"Prepared image {file_id!r} for post {post_id} has an invalid "
+                "compressed byte count."
+            )
+        actual_size = image_path.stat().st_size
+        if actual_size != expected_size:
+            raise ValueError(
+                f"Prepared image {file_id!r} for post {post_id} has compressed "
+                f"byte count {actual_size}; manifest expected {expected_size}."
+            )
+
+        expected_digest = image.get("sha256")
+        if not isinstance(expected_digest, str) or not re.fullmatch(
+            r"[0-9a-f]{64}", expected_digest
+        ):
+            raise ValueError(
+                f"Prepared image {file_id!r} for post {post_id} has no valid "
+                "SHA-256 checksum."
+            )
+        digest = hashlib.sha256()
+        with image_path.open("rb") as source:
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(block)
+        if digest.hexdigest() != expected_digest:
+            raise ValueError(
+                f"Prepared image {file_id!r} for post {post_id} failed its "
+                "SHA-256 integrity check."
+            )
+        paths[file_id] = image_path
+    return paths
 
 
 def google_from_environment():
@@ -1210,7 +1342,7 @@ def record_row_error(google, headers, row, error):
 
 
 def prepare_pipeline(diagnostics=None):
-    manifest = {"version": 1, "posts": []}
+    manifest = {"version": PIPELINE_MANIFEST_VERSION, "posts": []}
     save_pipeline_manifest(manifest)
     google = google_from_environment()
     headers, rows = google.read_sheet_rows()
@@ -1351,6 +1483,7 @@ def prepare_pipeline(diagnostics=None):
                 output_path = pipeline_data_dir() / relative_path
                 output_path.parent.mkdir(parents=True, exist_ok=True)
                 output_path.write_bytes(compressed)
+                compressed_sha256 = hashlib.sha256(compressed).hexdigest()
                 post["images"].append(
                     {
                         "id": image["id"],
@@ -1359,6 +1492,7 @@ def prepare_pipeline(diagnostics=None):
                         "artifact_path": relative_path.as_posix(),
                         "source_bytes": len(source_bytes),
                         "compressed_bytes": len(compressed),
+                        "sha256": compressed_sha256,
                     }
                 )
                 if diagnostics:
@@ -1370,6 +1504,7 @@ def prepare_pipeline(diagnostics=None):
                         name=image["name"],
                         source_bytes=len(source_bytes),
                         compressed_bytes=len(compressed),
+                        sha256=compressed_sha256,
                         artifact_path=relative_path.as_posix(),
                     )
 
@@ -1401,6 +1536,7 @@ def prepare_pipeline(diagnostics=None):
                             "file_id": image["id"],
                             "artifact_path": image["artifact_path"],
                             "compressed_bytes": image["compressed_bytes"],
+                            "sha256": image["sha256"],
                         }
                         for image in post["images"]
                     ],
@@ -1513,6 +1649,7 @@ def upload_pipeline(diagnostics=None):
         try:
             images = validate_images(post["images"], post_id)
             public_ids, expected_ids = staged_public_ids(row, images)
+            artifact_paths = validate_prepared_artifacts(images, post_id)
             if diagnostics:
                 diagnostics.record(
                     "cloudinary_post_upload_started",
@@ -1521,6 +1658,15 @@ def upload_pipeline(diagnostics=None):
                     sheet_status=row["status"],
                     image_count=len(images),
                     previously_saved_public_ids=public_ids,
+                    artifacts_validated=[
+                        {
+                            "file_id": image["id"],
+                            "artifact_path": image["artifact_path"],
+                            "compressed_bytes": image["compressed_bytes"],
+                            "sha256": image["sha256"],
+                        }
+                        for image in images
+                    ],
                     ordered_images=[
                         {
                             "file_id": image["id"],
@@ -1533,7 +1679,7 @@ def upload_pipeline(diagnostics=None):
                 )
             asset_folder = asset_folder_for(row)
             for index, image in enumerate(images):
-                image_path = pipeline_data_dir() / image["artifact_path"]
+                image_path = artifact_paths[image["id"]]
                 if diagnostics:
                     diagnostics.record(
                         "cloudinary_upload_started",

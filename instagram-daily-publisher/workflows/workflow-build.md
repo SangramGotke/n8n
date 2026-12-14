@@ -14,11 +14,15 @@ The workflow separates the work into dependent jobs:
   progressive JPEG (max 1440 px, quality 85, white compositing for transparency).
 - **Cloudinary** uploads the compressed files one by one, saves each confirmed
   stable public ID in the Sheet, and checks that its generated public HTTPS URL
-  returns JPEG data. Job artifacts pass the manifest and compressed files
-  between jobs and expire after one day.
+  returns JPEG data. Before any uploads for a post, every transferred image
+  must be inside the pipeline artifact directory and match its manifest byte
+  count and SHA-256 checksum. Job artifacts pass the manifest and compressed
+  files between jobs and expire after one day.
 - **Instagram** runs only in prod, waits 7 seconds after Cloudinary, rereads
   caption and hashtags from the Sheet, creates and polls carousel containers,
-  publishes, then marks confirmed posts `POSTED` with the media ID.
+  publishes, then marks confirmed posts `POSTED` with the media ID. Container
+  status polling has a 180-second deadline that bounds each request and retry
+  delay.
 
 - Manual **dev** runs Prepare and Cloudinary only: it stages every eligible
   READY row, records each public ID, and leaves the Sheet row `READY`. It never
@@ -46,6 +50,12 @@ when setup failed before the publisher could create a report. Secrets are
 redacted, resource IDs in configuration are masked, and captions, hashtags,
 and image contents are omitted. No additional repository secrets or variables
 are required.
+
+Each GitHub job has a 60-minute maximum runtime. API calls use finite request
+timeouts and retry transient network/HTTP failures up to four times. A runner
+shutdown or GitHub artifact-service outage can still prevent an artifact upload;
+the job log and summary identify that case, and the previous job's artifact/log
+remains the last available checkpoint.
 
 Configure the repository variables and secrets listed in the root
 [README](../README.md). A Sheet `post_id` must be numeric and maps to the
