@@ -287,7 +287,10 @@ class PublisherHelpersTests(unittest.TestCase):
             "cloudinary_public_ids": "",
         }
         failed_cloudinary = FakeCloudinary()
-        with self.assertRaisesRegex(RuntimeError, "not confirmed published"):
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "not confirmed published.*publish request timed out",
+        ):
             process_post(
                 FakeGoogle(),
                 failed_cloudinary,

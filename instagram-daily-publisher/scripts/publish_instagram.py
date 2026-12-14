@@ -624,8 +624,9 @@ def process_post(google, cloudinary, instagram, headers, row, drive_files):
                 f"NEEDS_REVIEW in Google Sheets: {sheet_error}"
             ) from error
         raise RuntimeError(
-            f"Post {post_id} was not confirmed published. Its Cloudinary assets "
-            "were retained for review; do not retry until Instagram is checked."
+            f"Post {post_id} was not confirmed published ({message}). Its "
+            "Cloudinary assets were retained for review; do not retry until "
+            "Instagram is checked."
         ) from error
 
     # Keep the assets recorded until deletion is confirmed. A later run can safely
@@ -654,13 +655,15 @@ def main(mode=None):
     sheet_tab = required_env("GOOGLE_SHEET_TAB")
     google = GoogleApis(service_account_json, sheet_id, sheet_tab)
     headers, rows = google.read_sheet_rows()
+    ready_rows = [row for row in rows if row["status"].upper() == "READY"]
+    ready_ids = ", ".join(row["post_id"] for row in ready_rows) or "(none)"
+    print(f"READY post IDs read from Sheet: {ready_ids}")
+
     drive_children = google.list_children(drive_parent_id)
     folders = build_folder_map(drive_children)
 
     candidates = []
-    for row in rows:
-        if row["status"].upper() != "READY":
-            continue
+    for row in ready_rows:
         try:
             validate_post_id(row["post_id"])
         except ValueError as error:
@@ -680,6 +683,9 @@ def main(mode=None):
             )
             continue
         candidates.append((row, folder))
+
+    candidate_ids = ", ".join(row["post_id"] for row, _ in candidates) or "(none)"
+    print(f"READY posts with matching Drive folders: {candidate_ids}")
 
     if not candidates:
         print(
