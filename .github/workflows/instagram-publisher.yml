@@ -95,7 +95,7 @@ jobs:
   cloudinary:
     name: Upload compressed images to Cloudinary
     needs: prepare
-    if: ${{ always() && needs.prepare.result != 'cancelled' }}
+    if: ${{ needs.prepare.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -162,11 +162,9 @@ jobs:
     needs: [prepare, cloudinary]
     if: >-
       ${{
-        always() &&
-        needs.prepare.result != 'cancelled' &&
-        needs.cloudinary.result != 'cancelled' &&
-        needs.cloudinary.result != 'skipped' &&
-        (github.event_name == 'schedule' || inputs.mode == 'prod')
+        needs.prepare.result == 'success' &&
+        needs.cloudinary.result == 'success' &&
+        (github.event_name != 'workflow_dispatch' || inputs.mode == 'prod')
       }}
     runs-on: ubuntu-latest
     timeout-minutes: 60

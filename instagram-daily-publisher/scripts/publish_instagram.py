@@ -30,7 +30,16 @@ REQUIRED_COLUMNS = (
     "ig_media_id",
     "last_error",
     "cloudinary_public_ids",
+    "prepare_status",
+    "cloudinary_status",
+    "instagram_status",
+    "workflow_run_url",
 )
+PIPELINE_STAGE_COLUMNS = {
+    "prepare": "prepare_status",
+    "cloudinary": "cloudinary_status",
+    "instagram": "instagram_status",
+}
 ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
 MAX_IMAGE_DIMENSION = 1440
 MAX_IMAGE_PIXELS = 50_000_000
@@ -306,6 +315,31 @@ def validate_post_id(post_id):
     if not re.fullmatch(r"\d{1,80}", post_id):
         raise ValueError(f"Invalid post_id {post_id!r}; use 1-80 digits.")
     return post_id
+
+
+def workflow_run_url():
+    repository = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    run_id = os.environ.get("GITHUB_RUN_ID", "").strip()
+    if not repository or not run_id:
+        return ""
+    server = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
+    return f"{server}/{repository}/actions/runs/{run_id}"
+
+
+def update_pipeline_stage(google, headers, row, stage, status, error=None):
+    updates = {
+        PIPELINE_STAGE_COLUMNS[stage]: status,
+        "workflow_run_url": workflow_run_url(),
+    }
+    if error is not None:
+        message = (
+            f"{type(error).__name__}: {error}"
+            if isinstance(error, BaseException)
+            else str(error)
+        )
+        updates["last_error"] = redact_diagnostic_text(message)[:1000]
+    google.update_row(headers, row["_sheet_row"], updates)
+    row.update(updates)
 
 
 def target_post_id_from_environment():
@@ -904,7 +938,7 @@ def compress_image(content, filename):
         raise ValueError(f"Could not safely decode Drive image {filename!r}: {error}") from error
 
 
-def build_folder_map(drive_children):
+def build_folder_map(drive_children, post_ids=None):
     folders = {}
     for child in drive_children:
         if child.get("mimeType") != "application/vnd.google-apps.folder":
@@ -913,6 +947,8 @@ def build_folder_map(drive_children):
         if not match:
             continue
         post_id = match.group(1)
+        if post_ids is not None and post_id not in post_ids:
+            continue
         if post_id in folders:
             raise ValueError(
                 f"Multiple Drive subfolders match post_id {post_id!r}; "
@@ -1001,6 +1037,7 @@ def staged_public_ids(row, images):
 def stage_post(google, cloudinary, headers, row, drive_files):
     post_id = row["post_id"]
     try:
+        update_pipeline_stage(google, headers, row, "cloudinary", "RUNNING")
         validate_post_id(post_id)
         images = validate_images(drive_files, post_id)
         build_caption(row["caption"], row["hashtags"])
@@ -1032,6 +1069,9 @@ def stage_post(google, cloudinary, headers, row, drive_files):
                     "Cloudinary returned an unexpected public ID; the ID was "
                     "saved to the Sheet for safe recovery."
                 )
+        update_pipeline_stage(
+            google, headers, row, "cloudinary", "SUCCEEDED", error=""
+        )
     except Exception as error:
         message = f"{type(error).__name__}: {error}"[:1000]
         try:
@@ -1039,6 +1079,9 @@ def stage_post(google, cloudinary, headers, row, drive_files):
                 headers, row["_sheet_row"], {"last_error": message}
             )
             row["last_error"] = message
+            update_pipeline_stage(
+                google, headers, row, "cloudinary", "FAILED", error
+            )
         except Exception as sheet_error:
             raise RuntimeError(
                 f"Cloudinary staging failed ({message}); also failed to record "
@@ -1064,6 +1107,7 @@ def process_post(
 ):
     post_id = row["post_id"]
     public_ids = parse_public_ids(row.get("cloudinary_public_ids", ""))
+    active_stage = "cloudinary"
 
     try:
         validate_post_id(post_id)
@@ -1082,6 +1126,8 @@ def process_post(
                 hashtag_count=len(re.findall(r"(?<!\w)#[^\s#]+", caption)),
                 assets_in_target_folder=assets_in_target_folder,
             )
+        if not assets_in_target_folder:
+            update_pipeline_stage(google, headers, row, "cloudinary", "RUNNING")
         set_status(
             google,
             headers,
@@ -1125,6 +1171,12 @@ def process_post(
                 image_url = cloudinary.delivery_url(returned_public_id)
             image_urls.append(image_url)
 
+        if not assets_in_target_folder:
+            update_pipeline_stage(
+                google, headers, row, "cloudinary", "SUCCEEDED", error=""
+            )
+        active_stage = "instagram"
+        update_pipeline_stage(google, headers, row, "instagram", "RUNNING")
         children = []
         for index, image_url in enumerate(image_urls):
             if diagnostics:
@@ -1187,6 +1239,10 @@ def process_post(
                 "NEEDS_REVIEW",
                 last_error=message,
                 cloudinary_public_ids=json.dumps(public_ids),
+                **{
+                    PIPELINE_STAGE_COLUMNS[active_stage]: "FAILED",
+                    "workflow_run_url": workflow_run_url(),
+                },
             )
             if diagnostics:
                 diagnostics.record(
@@ -1222,6 +1278,8 @@ def process_post(
         ig_media_id=instagram_media_id,
         last_error="",
         cloudinary_public_ids=json.dumps(public_ids),
+        instagram_status="SUCCEEDED",
+        workflow_run_url=workflow_run_url(),
     )
     if diagnostics:
         diagnostics.record(
@@ -1400,10 +1458,34 @@ def prepare_pipeline(diagnostics=None):
                 target_post_id=target_post_id,
                 current_status=current_status,
             )
+        if matching_row:
+            update_pipeline_stage(
+                google,
+                headers,
+                matching_row,
+                "prepare",
+                "FAILED",
+                message,
+            )
         raise ValueError(message)
 
-    drive_parent_id = required_env("GOOGLE_DRIVE_PARENT_FOLDER_ID")
-    folders = build_folder_map(google.list_children(drive_parent_id))
+    for row in eligible_rows:
+        update_pipeline_stage(google, headers, row, "prepare", "RUNNING")
+    try:
+        if eligible_rows:
+            drive_parent_id = required_env("GOOGLE_DRIVE_PARENT_FOLDER_ID")
+            folders = build_folder_map(
+                google.list_children(drive_parent_id),
+                {row["post_id"] for row in eligible_rows},
+            )
+        else:
+            folders = {}
+    except Exception as error:
+        for row in eligible_rows:
+            update_pipeline_stage(
+                google, headers, row, "prepare", "FAILED", error
+            )
+        raise
     if diagnostics:
         diagnostics.record(
             "drive_folder_index_loaded",
@@ -1458,6 +1540,9 @@ def prepare_pipeline(diagnostics=None):
                     sheet_status="NEEDS_REVIEW",
                     error=f"{type(error).__name__}: {error}",
                 )
+            update_pipeline_stage(
+                google, headers, row, "prepare", "FAILED", error
+            )
             continue
 
         folder = folders.get(post_id)
@@ -1477,6 +1562,9 @@ def prepare_pipeline(diagnostics=None):
                     post_id=post_id,
                     reason="matching_drive_folder_not_found",
                 )
+            update_pipeline_stage(
+                google, headers, row, "prepare", "FAILED", message
+            )
             continue
 
         post = {
@@ -1582,9 +1670,15 @@ def prepare_pipeline(diagnostics=None):
                         for image in post["images"]
                     ],
                 )
+                update_pipeline_stage(
+                    google, headers, row, "prepare", "SUCCEEDED", error=""
+                )
         except Exception as error:
             post["status"] = "prepare_failed"
             post["error"] = record_row_error(google, headers, row, error)
+            update_pipeline_stage(
+                google, headers, row, "prepare", "FAILED", error
+            )
             failures.append(post_id)
             if diagnostics:
                 diagnostics.record(
@@ -1691,6 +1785,15 @@ def upload_pipeline(diagnostics=None):
             post["error"] = (
                 "Sheet row is missing or is no longer eligible; skipping upload."
             )
+            if row:
+                update_pipeline_stage(
+                    google,
+                    headers,
+                    row,
+                    "cloudinary",
+                    "SKIPPED",
+                    post["error"],
+                )
             print(f"Skipping Cloudinary upload for post {post_id}: {post['error']}")
             if diagnostics:
                 diagnostics.record(
@@ -1700,6 +1803,7 @@ def upload_pipeline(diagnostics=None):
                 )
             continue
 
+        update_pipeline_stage(google, headers, row, "cloudinary", "RUNNING")
         try:
             images = validate_images(post["images"], post_id)
             public_ids, expected_ids = staged_public_ids(row, images)
@@ -1800,6 +1904,9 @@ def upload_pipeline(diagnostics=None):
 
             post["status"] = "uploaded"
             post["public_ids"] = public_ids
+            update_pipeline_stage(
+                google, headers, row, "cloudinary", "SUCCEEDED", error=""
+            )
             print(
                 f"Uploaded and verified {len(public_ids)} compressed Cloudinary "
                 f"images for post {post_id}."
@@ -1833,6 +1940,9 @@ def upload_pipeline(diagnostics=None):
                     + "; failed to record error in Google Sheets: "
                     + str(sheet_error)
                 )
+            update_pipeline_stage(
+                google, headers, row, "cloudinary", "FAILED", error
+            )
             print(
                 f"Failed to upload post {post_id}: "
                 f"{redact_diagnostic_text(error)}",
@@ -1958,6 +2068,15 @@ def publish_pipeline(diagnostics=None):
             post["error"] = (
                 "Sheet row is missing or is no longer eligible; skipping Instagram."
             )
+            if row:
+                update_pipeline_stage(
+                    google,
+                    headers,
+                    row,
+                    "instagram",
+                    "SKIPPED",
+                    post["error"],
+                )
             print(f"Skipping Instagram publish for post {post_id}: {post['error']}")
             if diagnostics:
                 diagnostics.record(
@@ -2093,8 +2212,14 @@ def main(mode=None, stage=None):
     ready_ids = ", ".join(row["post_id"] for row in ready_rows) or "(none)"
     print(f"Eligible post IDs read from Sheet: {ready_ids}")
 
-    drive_children = google.list_children(drive_parent_id)
-    folders = build_folder_map(drive_children)
+    if ready_rows:
+        drive_children = google.list_children(drive_parent_id)
+        folders = build_folder_map(
+            drive_children,
+            {row["post_id"] for row in ready_rows},
+        )
+    else:
+        folders = {}
 
     candidates = []
     for row in ready_rows:

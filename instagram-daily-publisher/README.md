@@ -101,7 +101,7 @@ last successful operation.
 2. Share the `insta-posts` Drive parent folder with the service account email as
    a viewer. Share the publishing queue spreadsheet with that account as an
    editor.
-3. Use a tab named `Posts` and the columns in
+3. Use a tab named `Prompts` and the columns in
    [`sheets/posts-template.csv`](sheets/posts-template.csv). Keep `post_id`
    unique and numeric, preferably stored as text if leading zeroes matter.
 4. Create each Drive subfolder as `<post_id> - <Topic Title>`, for example
@@ -116,7 +116,10 @@ last successful operation.
 The Sheet's `cloudinary_public_ids` field is maintained by the action. It stores
 a JSON array of Cloudinary public IDs in Drive image order. Do not edit it. IDs
 are saved after each confirmed upload, so retries safely overwrite the same
-stable IDs rather than creating duplicate assets.
+stable IDs rather than creating duplicate assets. Add the `prepare_status`,
+`cloudinary_status`, `instagram_status`, and `workflow_run_url` columns from the
+template; each stage writes `RUNNING`, `SUCCEEDED`, `FAILED`, or `SKIPPED` and
+the current GitHub Actions run link.
 
 ## Cloudinary folder layout
 

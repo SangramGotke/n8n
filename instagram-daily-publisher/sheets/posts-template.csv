@@ -1,2 +1,2 @@
-post_id,status,caption,hashtags,ig_media_id,last_error,cloudinary_public_ids
-1,DRAFT,"Write the Instagram caption here.","#news #dailyupdate",,,""
+post_id,status,caption,hashtags,ig_media_id,last_error,cloudinary_public_ids,prepare_status,cloudinary_status,instagram_status,workflow_run_url
+1,DRAFT,"Write the Instagram caption here.","#news #dailyupdate",,,"",,,,

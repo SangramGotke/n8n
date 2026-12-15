@@ -34,6 +34,9 @@ The workflow separates the work into dependent jobs:
 
 Instagram declares both Prepare and Cloudinary as job dependencies, so it does
 not start until Cloudinary has finished and its artifact upload step is complete.
+Cloudinary is gated on Prepare success; Instagram is gated on both earlier jobs
+succeeding. `always()` is reserved for uploading diagnostics and writing job
+summaries; it never lets a publishing job bypass a failed dependency.
 Its Actions summary reports how many uploaded posts were received, confirmed
 published, failed, or skipped; a successful run with zero eligible posts is a
 no-op, not a publication.
@@ -68,6 +71,16 @@ when setup failed before the publisher could create a report. Secrets are
 redacted, resource IDs in configuration are masked, and captions, hashtags,
 and image contents are omitted. No additional repository secrets or variables
 are required.
+
+The Sheet tracks `prepare_status`, `cloudinary_status`, `instagram_status`, and
+`workflow_run_url` for each post. Each stage records `RUNNING`, then
+`SUCCEEDED`, `FAILED`, or `SKIPPED`, with the current Actions run link. A retry
+re-prepares files because workflow artifacts are scoped to a single run;
+Cloudinary's stable public IDs are saved per image and overwritten on retry,
+while Instagram failures become `NEEDS_REVIEW` and are never automatically
+replayed. A confirmed `POSTED` row is not selected for publishing again.
+Add these four columns to the `Prompts` Sheet using the CSV template before
+deploying this version.
 
 Each GitHub job has a 60-minute maximum runtime. API calls use finite request
 timeouts and retry transient network/HTTP failures up to four times. A runner

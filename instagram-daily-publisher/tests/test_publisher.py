@@ -33,6 +33,7 @@ from scripts.publish_instagram import (
     sheet_row_is_eligible,
     stage_post,
     target_post_id_from_environment,
+    update_pipeline_stage,
     upload_pipeline,
     validate_images,
     validate_prepared_artifacts,
@@ -575,6 +576,31 @@ class PublisherHelpersTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Invalid post_id"):
                 target_post_id_from_environment()
 
+    def test_pipeline_stage_checkpoint_records_status_and_workflow_reference(self):
+        google = Mock()
+        row = {"_sheet_row": 6}
+        with patch.dict(
+            os.environ,
+            {
+                "GITHUB_REPOSITORY": "SangramGotke/n8n",
+                "GITHUB_RUN_ID": "123456",
+                "GITHUB_SERVER_URL": "https://github.com",
+            },
+            clear=True,
+        ):
+            update_pipeline_stage(
+                google, ["prepare_status", "workflow_run_url"], row, "prepare",
+                "SUCCEEDED",
+            )
+
+        updates = google.update_row.call_args.args[2]
+        self.assertEqual(updates["prepare_status"], "SUCCEEDED")
+        self.assertEqual(
+            updates["workflow_run_url"],
+            "https://github.com/SangramGotke/n8n/actions/runs/123456",
+        )
+        self.assertEqual(row["prepare_status"], "SUCCEEDED")
+
     def test_prepare_pipeline_fails_clearly_for_ineligible_target(self):
         with tempfile.TemporaryDirectory() as data_dir:
             environment = {
@@ -596,6 +622,25 @@ class PublisherHelpersTests(unittest.TestCase):
                     ValueError, "Target post 123 is not eligible.*NEEDS_REVIEW"
                 ):
                     prepare_pipeline()
+                google_class.return_value.list_children.assert_not_called()
+
+    def test_prepare_empty_queue_does_not_index_unrelated_drive_folders(self):
+        with tempfile.TemporaryDirectory() as data_dir:
+            environment = {
+                "PIPELINE_DATA_DIR": data_dir,
+                "GOOGLE_SERVICE_ACCOUNT_JSON": "{}",
+                "GOOGLE_SHEET_ID": "sheet-id",
+                "GOOGLE_SHEET_TAB": "Prompts",
+            }
+            with (
+                patch.dict(os.environ, environment, clear=True),
+                patch("scripts.publish_instagram.GoogleApis") as google_class,
+            ):
+                google_class.return_value.read_sheet_rows.return_value = (
+                    ["post_id", "status"],
+                    [{"post_id": "8", "status": "DISPATCHED", "_sheet_row": 2}],
+                )
+                prepare_pipeline()
                 google_class.return_value.list_children.assert_not_called()
 
     def test_drive_folder_map_uses_leading_numeric_post_id(self):
@@ -627,6 +672,30 @@ class PublisherHelpersTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Multiple Drive subfolders"):
             build_folder_map(folders)
 
+    def test_drive_folder_map_ignores_duplicates_for_unselected_posts(self):
+        folders = [
+            {
+                "id": "selected",
+                "name": "123 - Selected",
+                "mimeType": "application/vnd.google-apps.folder",
+            },
+            {
+                "id": "duplicate-a",
+                "name": "8 - Old",
+                "mimeType": "application/vnd.google-apps.folder",
+            },
+            {
+                "id": "duplicate-b",
+                "name": "8 - New",
+                "mimeType": "application/vnd.google-apps.folder",
+            },
+        ]
+
+        self.assertEqual(
+            build_folder_map(folders, {"123"}),
+            {"123": folders[0]},
+        )
+
     def test_carousel_requires_two_through_ten_supported_images(self):
         files = [
             {"id": str(index), "name": f"{index:02}.png", "mimeType": "image/png"}
@@ -644,7 +713,15 @@ class PublisherHelpersTests(unittest.TestCase):
             )
 
     def test_assets_are_deleted_only_after_confirmed_publish(self):
-        headers = ["status", "last_error", "cloudinary_public_ids", "ig_media_id"]
+        headers = [
+            "status",
+            "last_error",
+            "cloudinary_public_ids",
+            "ig_media_id",
+            "cloudinary_status",
+            "instagram_status",
+            "workflow_run_url",
+        ]
         images = [
             {"id": "one", "name": "01.png", "mimeType": "image/png"},
             {"id": "two", "name": "02.png", "mimeType": "image/png"},
@@ -672,6 +749,22 @@ class PublisherHelpersTests(unittest.TestCase):
                 for update in google.updates
             )
         )
+        self.assertEqual(
+            [
+                update["cloudinary_status"]
+                for update in google.updates
+                if "cloudinary_status" in update
+            ],
+            ["RUNNING", "SUCCEEDED"],
+        )
+        self.assertEqual(
+            [
+                update.get("instagram_status")
+                for update in google.updates
+                if "instagram_status" in update
+            ],
+            ["RUNNING", "SUCCEEDED"],
+        )
         self.assertEqual(len(cloudinary.deleted), 2)
         self.assertEqual(row["cloudinary_public_ids"], "")
 
@@ -682,12 +775,13 @@ class PublisherHelpersTests(unittest.TestCase):
             "cloudinary_public_ids": "",
         }
         failed_cloudinary = FakeCloudinary()
+        failed_google = FakeGoogle()
         with self.assertRaisesRegex(
             RuntimeError,
             "not confirmed published.*publish request timed out",
         ):
             process_post(
-                FakeGoogle(),
+                failed_google,
                 failed_cloudinary,
                 FakeInstagram(fail_publish=True),
                 headers,
@@ -698,6 +792,22 @@ class PublisherHelpersTests(unittest.TestCase):
         self.assertEqual(failed_row["status"], "NEEDS_REVIEW")
         self.assertEqual(len(failed_cloudinary.deleted), 0)
         self.assertTrue(failed_row["cloudinary_public_ids"])
+        self.assertEqual(
+            [
+                update["cloudinary_status"]
+                for update in failed_google.updates
+                if "cloudinary_status" in update
+            ],
+            ["RUNNING", "SUCCEEDED"],
+        )
+        self.assertEqual(
+            [
+                update["instagram_status"]
+                for update in failed_google.updates
+                if "instagram_status" in update
+            ],
+            ["RUNNING", "FAILED"],
+        )
 
     def test_dev_stages_cloudinary_assets_and_leaves_sheet_row_ready(self):
         images = [
@@ -726,7 +836,11 @@ class PublisherHelpersTests(unittest.TestCase):
         self.assertEqual(len(cloudinary.uploaded), 2)
         self.assertEqual(google.downloaded, ["one", "two"])
         self.assertEqual(
-            [next(iter(update)) for update in google.updates],
+            [
+                next(iter(update))
+                for update in google.updates
+                if "cloudinary_public_ids" in update
+            ],
             ["cloudinary_public_ids", "cloudinary_public_ids"],
         )
 
@@ -922,6 +1036,15 @@ class PublisherHelpersTests(unittest.TestCase):
                 compressed_events[0]["compressed_bytes"],
             )
             self.assertEqual(report["outputs"]["prepared_posts"], 1)
+            prepare_stage_updates = [
+                call.args[2]["prepare_status"]
+                for call in google.update_row.call_args_list
+                if "prepare_status" in call.args[2]
+            ]
+            self.assertEqual(
+                prepare_stage_updates,
+                ["RUNNING", "SUCCEEDED"],
+            )
             output_path = Path(environment["PIPELINE_DATA_DIR"]) / post["images"][0][
                 "artifact_path"
             ]
@@ -1160,6 +1283,21 @@ class PublisherHelpersTests(unittest.TestCase):
                 [post["status"] for post in manifest["posts"]],
                 ["prepare_failed", "prepared"],
             )
+            stage_statuses = {}
+            for row in rows:
+                stage_statuses[row["post_id"]] = [
+                    call.args[2]["prepare_status"]
+                    for call in google.update_row.call_args_list
+                    if call.args[1] == row["_sheet_row"]
+                    and "prepare_status" in call.args[2]
+                ]
+            self.assertEqual(
+                stage_statuses,
+                {
+                    "123": ["RUNNING", "FAILED"],
+                    "124": ["RUNNING", "SUCCEEDED"],
+                },
+            )
             self.assertEqual(report["outputs"]["prepared_posts"], 1)
             self.assertEqual(report["outputs"]["failed_posts"], 1)
             self.assertIn(
@@ -1360,8 +1498,20 @@ class PublisherHelpersTests(unittest.TestCase):
                 cloudinary.verify_delivery_url.call_args_list,
                 [unittest.mock.call(public_id) for public_id in expected_ids],
             )
+            cloudinary_stage_updates = [
+                call.args[2]["cloudinary_status"]
+                for call in google.update_row.call_args_list
+                if "cloudinary_status" in call.args[2]
+            ]
+            self.assertEqual(cloudinary_stage_updates, ["RUNNING", "SUCCEEDED"])
             self.assertEqual(
-                json.loads(google.update_row.call_args.args[2]["cloudinary_public_ids"]),
+                json.loads(
+                    next(
+                        call.args[2]
+                        for call in reversed(google.update_row.call_args_list)
+                        if "cloudinary_public_ids" in call.args[2]
+                    )["cloudinary_public_ids"]
+                ),
                 expected_ids,
             )
 
@@ -1443,7 +1593,13 @@ class PublisherHelpersTests(unittest.TestCase):
                 )
             )
             self.assertEqual(
-                json.loads(google.update_row.call_args_list[0].args[2]["cloudinary_public_ids"]),
+                json.loads(
+                    next(
+                        call.args[2]
+                        for call in google.update_row.call_args_list
+                        if "cloudinary_public_ids" in call.args[2]
+                    )["cloudinary_public_ids"]
+                ),
                 [first_id],
             )
             self.assertEqual(
@@ -1451,6 +1607,14 @@ class PublisherHelpersTests(unittest.TestCase):
                 "upload_failed",
             )
             self.assertEqual(row["last_error"], "RuntimeError: simulated Cloudinary outage")
+            self.assertEqual(
+                [
+                    call.args[2]["cloudinary_status"]
+                    for call in google.update_row.call_args_list
+                    if "cloudinary_status" in call.args[2]
+                ],
+                ["RUNNING", "FAILED"],
+            )
             self.assertEqual(report["status"], "failed")
             self.assertEqual(report["outputs"]["failed_posts"], 1)
             self.assertEqual(report["outputs"]["image_count"], 1)
