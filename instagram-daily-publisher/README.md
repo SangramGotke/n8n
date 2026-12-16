@@ -201,10 +201,49 @@ assets and clear their IDs before retrying.
 
 Errors fail the GitHub Actions run and are written to `last_error` when
 possible. The action never stores API credentials in the repository.
-Dependencies are listed in [`requirements.txt`](requirements.txt), and focused
-offline tests are in [`tests/test_publisher.py`](tests/test_publisher.py).
+Instagram dependencies are listed in [`requirements.txt`](requirements.txt);
+Mahabharata dependencies are isolated in
+[`mahabharata-requirements.txt`](mahabharata-requirements.txt). Offline tests
+are in [`tests/test_publisher.py`](tests/test_publisher.py) and
+[`tests/test_mahabharata_pipeline.py`](tests/test_mahabharata_pipeline.py).
 
 If a run is cancelled while the row is `PROCESSING`, check Instagram before
 changing the row. For any `NEEDS_REVIEW` post, only set it back to `READY` after
 confirming it was not published. Keep saved IDs when retrying the same images;
 clear them and remove the assets only when you need to replace those images.
+
+## Mahabharata story publisher
+
+The separate `.github/workflows/mahabharata-publisher.yml` workflow runs
+`scripts/mahabharata_pipeline.py`; it does not modify or invoke the Instagram
+carousel workflow. It runs on manual dispatch, at 02:00 and 14:00 UTC, or on
+the dedicated `mahabharata_story_ready` repository-dispatch event. A run claims
+only the first `PENDING` row in the first worksheet and exits successfully when
+there are no pending stories.
+
+The Mahabharata sheet uses columns A-L as follows: Story ID, Title, Authentic
+Source & Reference, Story Summary / Key Beats, Format, Status, Taken At,
+Created At, Posted At, Drive Folder URL, Voice Engine Used, and Instagram Post
+URL. Set Format to `REEL`, `CAROUSEL`, or `BOTH`. Status progresses through
+`PENDING`, `TAKEN`, `CREATED`, and `POSTED`; failures are recorded as
+`FAILED: <reason>` without clearing earlier timestamps. The story folder and
+slide names are reused on retries; successful Instagram permalinks are saved
+as they are returned so a partial `BOTH` publish is visible for review.
+
+Configure these exact GitHub Actions values:
+
+**Secrets:** `GEMINI_API_KEY`, `MBH_SHEET_ID`, `MBH_DRIVE_FOLDER_ID`,
+`ELEVENLABS_API_KEY` (optional), `CLOUDINARY_API_KEY`,
+`CLOUDINARY_API_SECRET`, `CLOUDINARY_CLOUD_NAME`,
+`GOOGLE_SERVICE_ACCOUNT_JSON`, and `INSTAGRAM_ACCESS_TOKEN`.
+
+**Variables:** `INSTAGRAM_USER_ID` and `META_GRAPH_API_VERSION`.
+
+The Google service account needs Sheets and Drive access to the configured
+spreadsheet and parent folder. The runner installs FFmpeg and the isolated
+dependencies in `mahabharata-requirements.txt`; ElevenLabs failures or an
+absent key fall back to retried `edge-tts`. Reel and carousel Instagram
+containers are polled until `FINISHED` before publishing. The workflow fails
+the run and marks the claimed row failed for generation, upload, media, or
+publishing errors. Inspect the row's saved URL before manually resetting a
+failed `BOTH` story to `PENDING`, because one format may already have posted.

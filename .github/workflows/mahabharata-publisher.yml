@@ -1,0 +1,53 @@
+name: Publish Mahabharata Comic & Reel
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 2,14 * * *"
+  repository_dispatch:
+    types:
+      - mahabharata_story_ready
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mahabharata-publisher
+  cancel-in-progress: false
+
+jobs:
+  publish-mahabharata-story:
+    name: Generate and publish one Mahabharata story
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes ffmpeg
+
+      - name: Install Mahabharata pipeline dependencies
+        run: python -m pip install -r instagram-daily-publisher/mahabharata-requirements.txt
+
+      - name: Generate and publish the next PENDING story
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          MBH_SHEET_ID: ${{ secrets.MBH_SHEET_ID }}
+          MBH_DRIVE_FOLDER_ID: ${{ secrets.MBH_DRIVE_FOLDER_ID }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
+          CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
+          CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
+          ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
+          INSTAGRAM_ACCESS_TOKEN: ${{ secrets.INSTAGRAM_ACCESS_TOKEN }}
+          INSTAGRAM_USER_ID: ${{ vars.INSTAGRAM_USER_ID }}
+          META_GRAPH_API_VERSION: ${{ vars.META_GRAPH_API_VERSION }}
+        run: python instagram-daily-publisher/scripts/mahabharata_pipeline.py
