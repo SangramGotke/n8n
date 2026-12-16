@@ -24,10 +24,10 @@ class FakeSheet:
     def row_values(self, row_number):
         return self.rows[row_number - 1]
 
-    def update(self, cell_range, values):
-        self.range_updates.append((cell_range, values))
-        if ":" in cell_range:
-            start, end = cell_range.split(":")
+    def update(self, values=None, range_name=None):
+        self.range_updates.append((range_name, values))
+        if ":" in range_name:
+            start, end = range_name.split(":")
             row_number = int("".join(character for character in start if character.isdigit()))
             start_column = "".join(character for character in start if character.isalpha())
             end_column = "".join(character for character in end if character.isalpha())
@@ -566,6 +566,21 @@ class MahabharataPipelineTests(unittest.TestCase):
         plan["slide_prompts"][4] = " "
         with self.assertRaisesRegex(ValueError, "exactly 9"):
             pipeline.validate_story_plan(plan)
+
+    def test_story_plan_uses_current_stable_gemini_text_model(self):
+        client = Mock()
+        client.models.generate_content.return_value = SimpleNamespace(
+            text=json.dumps(sample_plan())
+        )
+
+        self.assertEqual(
+            pipeline.generate_story_plan(sample_story(), client=client),
+            sample_plan(),
+        )
+        self.assertEqual(
+            client.models.generate_content.call_args.kwargs["model"],
+            "gemini-3.8-flash",
+        )
 
     def test_elevenlabs_success_keeps_audio_for_reel_assembly(self):
         with tempfile.TemporaryDirectory() as temp_dir:

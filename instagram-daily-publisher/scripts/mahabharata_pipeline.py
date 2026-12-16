@@ -53,6 +53,8 @@ ELEVENLABS_VOICE_ID = "pNInz6obpgDQGcFmaJgB"
 POLL_INTERVAL_SECONDS = 10
 CONTAINER_TIMEOUT_SECONDS = 300
 MANIFEST_VERSION = 1
+GEMINI_STORY_MODEL = "gemini-3.8-flash"
+GEMINI_IMAGE_MODEL = "gemini-3.1-flash-image"
 
 STYLE_ANCHOR = (
     "Respectful Indian devotional realistic comic-book illustration, dignified "
@@ -106,7 +108,10 @@ def claim_next_pending_row(sheet, require_trace_headers=False):
 
         trace_columns = _trace_columns(headers) if require_trace_headers else None
         taken_at = now_ist()
-        sheet.update(f"F{row_index}:G{row_index}", [["TAKEN", taken_at]])
+        sheet.update(
+            values=[["TAKEN", taken_at]],
+            range_name=f"F{row_index}:G{row_index}",
+        )
         return {
             "row_idx": row_index,
             "story_id": _cell(values, 0),
@@ -411,7 +416,7 @@ Return only valid JSON with keys narration_script, slide_prompts (nine strings),
 and instagram_caption.
 """
     response = client.models.generate_content(
-        model="gemini-2.5-pro",
+        model=GEMINI_STORY_MODEL,
         contents=prompt,
         config=types.GenerateContentConfig(response_mime_type="application/json"),
     )
@@ -439,7 +444,7 @@ def generate_comic_slides(slide_prompts, out_dir, client=None):
     paths = []
     for index, scene in enumerate(slide_prompts, start=1):
         result = client.models.generate_images(
-            model="gemini-3.1-flash-image",
+            model=GEMINI_IMAGE_MODEL,
             prompt=f"{STYLE_ANCHOR} Panel {index} of {SLIDE_COUNT}: {scene}",
             config=types.GenerateImagesConfig(
                 number_of_images=1,

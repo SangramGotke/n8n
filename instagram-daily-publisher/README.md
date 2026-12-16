@@ -287,3 +287,9 @@ containers are polled until `FINISHED` before publishing. The workflow fails
 the run and marks the claimed row failed for generation, upload, media, or
 publishing errors. Inspect the row's saved URL before manually resetting a
 failed `BOTH` story to `PENDING`, because one format may already have posted.
+
+Story-plan generation uses the stable `gemini-3.8-flash` text model, and slide
+generation uses `gemini-3.1-flash-image`. See Google's
+[Gemini 3.8 Flash](https://aistudio.google.com/docs/models/gemini-3.8-flash)
+and [Gemini 3.1 Flash Image](https://aistudio.google.com/docs/models/gemini-3.1-flash-image)
+model documentation for availability and pricing.
