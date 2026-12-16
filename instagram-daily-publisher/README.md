@@ -221,6 +221,27 @@ the dedicated `mahabharata_story_ready` repository-dispatch event. A run claims
 only the first `PENDING` row in the first worksheet and exits successfully when
 there are no pending stories.
 
+The workflow has five dependent jobs: **Generate** claims a row, creates the
+narration/slide prompts and nine Drive slides; **Media** creates voiceover and
+the Reel video (or records that media is unnecessary for a carousel);
+**Cloudinary** uploads and verifies publishing media; **Publish** waits seven
+seconds, publishes the requested format(s), and records each confirmed
+permalink; **Finalize** marks the row `POSTED` only after all required
+permalinks are present. Publish is gated on successful Generate, Media, and
+Cloudinary jobs. The always-run final job either finalizes a successful publish
+or reconciles the first failed/interrupted stage to the Sheet. Each job has its
+own report and one-day artifact, and later jobs consume only the artifact from
+their immediate predecessor.
+
+For a failed stage, use **Re-run failed jobs** on that same Actions run. Its
+completed upstream jobs and their artifacts remain available, while a
+completed generation checkpoint is reused for that run; generation retries
+replace the same named Drive slides. Do not start a new workflow run to resume
+an already claimed story: a new run begins by looking for a `PENDING` row.
+Instagram publishing that was interrupted with an uncertain result is marked
+`NEEDS_REVIEW` and is intentionally blocked from automatic replay. Verify
+Instagram before manually resetting such a row.
+
 The Mahabharata sheet uses columns A-L as follows: Story ID, Title, Authentic
 Source & Reference, Story Summary / Key Beats, Format, Status, Taken At,
 Created At, Posted At, Drive Folder URL, Voice Engine Used, and Instagram Post
@@ -229,6 +250,25 @@ URL. Set Format to `REEL`, `CAROUSEL`, or `BOTH`. Status progresses through
 `FAILED: <reason>` without clearing earlier timestamps. The story folder and
 slide names are reused on retries; successful Instagram permalinks are saved
 as they are returned so a partial `BOTH` publish is visible for review.
+
+Add these seven headers to columns M-S in the first worksheet before running
+the staged workflow:
+
+| Column | Header |
+| --- | --- |
+| M | `generation_status` |
+| N | `media_status` |
+| O | `cloudinary_status` |
+| P | `instagram_status` |
+| Q | `finalize_status` |
+| R | `workflow_run_url` |
+| S | `last_error` |
+
+The stage status cells show `RUNNING`, `SUCCEEDED`, `FAILED`, `SKIPPED`, or
+`NEEDS_REVIEW`. `workflow_run_url` links to the Actions run, and `last_error`
+contains a sanitized stage failure. The publisher validates these headers
+before claiming a pending story; adding them is required and does not change
+the existing A-L layout.
 
 Configure these exact GitHub Actions values:
 

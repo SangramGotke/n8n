@@ -15,11 +15,22 @@ concurrency:
   group: mahabharata-publisher
   cancel-in-progress: false
 
+env:
+  PIPELINE_DATA_DIR: pipeline-data
+
 jobs:
-  publish-mahabharata-story:
-    name: Generate and publish one Mahabharata story
+  generate:
+    name: Claim story, generate script and slides
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
+    outputs:
+      story_found: ${{ steps.capture-story.outputs.story_found }}
+    env:
+      PUBLISH_STAGE: generate
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      MBH_SHEET_ID: ${{ secrets.MBH_SHEET_ID }}
+      MBH_DRIVE_FOLDER_ID: ${{ secrets.MBH_DRIVE_FOLDER_ID }}
+      GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -28,26 +39,326 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: instagram-daily-publisher/mahabharata-requirements.txt
+
+      - name: Install generation dependencies
+        run: python -m pip install -r instagram-daily-publisher/mahabharata-requirements.txt
+
+      - name: Claim the next PENDING story and generate narration and slides
+        run: python instagram-daily-publisher/scripts/mahabharata_pipeline.py --stage generate
+
+      - name: Capture whether a story was claimed
+        id: capture-story
+        if: always()
+        shell: bash
+        run: |
+          story_found=false
+          if [ -f pipeline-data/manifest.json ]; then
+            story_found="$(jq -r '.story_found == true' pipeline-data/manifest.json 2>/dev/null || echo false)"
+          fi
+          echo "story_found=$story_found" >> "$GITHUB_OUTPUT"
+
+      - name: Pass generated story and slides to media job
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mahabharata-generated
+          path: pipeline-data/
+          if-no-files-found: warn
+          retention-days: 1
+          overwrite: true
+
+      - name: Add generation result to Actions summary
+        if: always()
+        env:
+          JOB_RESULT: ${{ job.status }}
+        shell: bash
+        run: |
+          {
+            echo "### Generate job result"
+            echo "- GitHub job status: \`$JOB_RESULT\`"
+            if [ -f pipeline-data/reports/generate.json ]; then
+              echo "- Stage report:"
+              jq -r '"  - Status: \(.status)\n  - Inputs: \(.inputs)\n  - Outputs: \(.outputs)"' pipeline-data/reports/generate.json
+              echo "- Full event trace and generated files are in the \`mahabharata-generated\` artifact."
+            else
+              echo "- No publisher report was created; inspect the setup or generation step logs."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  media:
+    name: Generate voiceover and assemble video
+    needs: generate
+    if: ${{ needs.generate.result == 'success' && needs.generate.outputs.story_found == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      PUBLISH_STAGE: media
+      MBH_SHEET_ID: ${{ secrets.MBH_SHEET_ID }}
+      GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+      ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: instagram-daily-publisher/mahabharata-requirements.txt
 
       - name: Install FFmpeg
         run: |
           sudo apt-get update
           sudo apt-get install --yes ffmpeg
 
-      - name: Install Mahabharata pipeline dependencies
+      - name: Install media dependencies
         run: python -m pip install -r instagram-daily-publisher/mahabharata-requirements.txt
 
-      - name: Generate and publish the next PENDING story
+      - name: Download generated slides and manifest
+        uses: actions/download-artifact@v4
+        with:
+          name: mahabharata-generated
+          path: pipeline-data/
+
+      - name: Generate voiceover and assemble Reel video when required
+        run: python instagram-daily-publisher/scripts/mahabharata_pipeline.py --stage media
+
+      - name: Pass media and manifest to Cloudinary job
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mahabharata-media
+          path: pipeline-data/
+          if-no-files-found: warn
+          retention-days: 1
+          overwrite: true
+
+      - name: Add media result to Actions summary
+        if: always()
         env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          MBH_SHEET_ID: ${{ secrets.MBH_SHEET_ID }}
-          MBH_DRIVE_FOLDER_ID: ${{ secrets.MBH_DRIVE_FOLDER_ID }}
-          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
-          CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
-          CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
-          CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
-          ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
-          INSTAGRAM_ACCESS_TOKEN: ${{ secrets.INSTAGRAM_ACCESS_TOKEN }}
-          INSTAGRAM_USER_ID: ${{ vars.INSTAGRAM_USER_ID }}
-          META_GRAPH_API_VERSION: ${{ vars.META_GRAPH_API_VERSION }}
-        run: python instagram-daily-publisher/scripts/mahabharata_pipeline.py
+          JOB_RESULT: ${{ job.status }}
+        shell: bash
+        run: |
+          {
+            echo "### Media job result"
+            echo "- GitHub job status: \`$JOB_RESULT\`"
+            if [ -f pipeline-data/reports/media.json ]; then
+              echo "- Stage report:"
+              jq -r '"  - Status: \(.status)\n  - Inputs: \(.inputs)\n  - Outputs: \(.outputs)"' pipeline-data/reports/media.json
+              echo "- Full event trace and media files are in the \`mahabharata-media\` artifact."
+            else
+              echo "- No publisher report was created; inspect the setup or media step logs."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  cloudinary:
+    name: Upload and verify Cloudinary media
+    needs: [generate, media]
+    if: ${{ needs.generate.result == 'success' && needs.generate.outputs.story_found == 'true' && needs.media.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      PUBLISH_STAGE: cloudinary
+      MBH_SHEET_ID: ${{ secrets.MBH_SHEET_ID }}
+      GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+      CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
+      CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
+      CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: instagram-daily-publisher/mahabharata-requirements.txt
+
+      - name: Install Cloudinary dependencies
+        run: python -m pip install -r instagram-daily-publisher/mahabharata-requirements.txt
+
+      - name: Download verified media artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: mahabharata-media
+          path: pipeline-data/
+
+      - name: Upload and verify media URLs
+        run: python instagram-daily-publisher/scripts/mahabharata_pipeline.py --stage cloudinary
+
+      - name: Pass verified Cloudinary URLs to Instagram job
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mahabharata-cloudinary
+          path: pipeline-data/
+          if-no-files-found: warn
+          retention-days: 1
+          overwrite: true
+
+      - name: Add Cloudinary result to Actions summary
+        if: always()
+        env:
+          JOB_RESULT: ${{ job.status }}
+        shell: bash
+        run: |
+          {
+            echo "### Cloudinary job result"
+            echo "- GitHub job status: \`$JOB_RESULT\`"
+            if [ -f pipeline-data/reports/cloudinary.json ]; then
+              echo "- Stage report:"
+              jq -r '"  - Status: \(.status)\n  - Inputs: \(.inputs)\n  - Outputs: \(.outputs)"' pipeline-data/reports/cloudinary.json
+              echo "- Full event trace and upload state are in the \`mahabharata-cloudinary\` artifact."
+            else
+              echo "- No publisher report was created; inspect the setup or Cloudinary step logs."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: Publish confirmed Instagram media
+    needs: [generate, media, cloudinary]
+    if: ${{ needs.generate.result == 'success' && needs.generate.outputs.story_found == 'true' && needs.media.result == 'success' && needs.cloudinary.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      PUBLISH_STAGE: publish
+      MBH_SHEET_ID: ${{ secrets.MBH_SHEET_ID }}
+      GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+      CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
+      CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
+      CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
+      INSTAGRAM_ACCESS_TOKEN: ${{ secrets.INSTAGRAM_ACCESS_TOKEN }}
+      INSTAGRAM_USER_ID: ${{ vars.INSTAGRAM_USER_ID }}
+      META_GRAPH_API_VERSION: ${{ vars.META_GRAPH_API_VERSION }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: instagram-daily-publisher/mahabharata-requirements.txt
+
+      - name: Install Instagram dependencies
+        run: python -m pip install -r instagram-daily-publisher/mahabharata-requirements.txt
+
+      - name: Download verified Cloudinary manifest
+        uses: actions/download-artifact@v4
+        with:
+          name: mahabharata-cloudinary
+          path: pipeline-data/
+
+      - name: Wait 7 seconds, then publish Instagram media
+        run: |
+          sleep 7
+          python instagram-daily-publisher/scripts/mahabharata_pipeline.py --stage publish
+
+      - name: Pass confirmed Instagram results to finalization job
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mahabharata-published
+          path: pipeline-data/
+          if-no-files-found: warn
+          retention-days: 1
+          overwrite: true
+
+      - name: Add Instagram result to Actions summary
+        if: always()
+        env:
+          JOB_RESULT: ${{ job.status }}
+        shell: bash
+        run: |
+          {
+            echo "### Instagram job result"
+            echo "- GitHub job status: \`$JOB_RESULT\`"
+            if [ -f pipeline-data/reports/publish.json ]; then
+              echo "- Stage report:"
+              jq -r '"  - Status: \(.status)\n  - Inputs: \(.inputs)\n  - Outputs: \(.outputs)"' pipeline-data/reports/publish.json
+              echo "- Confirmed permalinks and full event trace are in the \`mahabharata-published\` artifact."
+            else
+              echo "- No publisher report was created; inspect the setup or Instagram step logs."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  finalize:
+    name: Finalize Sheet row or reconcile failed stage
+    needs: [generate, media, cloudinary, publish]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      MBH_SHEET_ID: ${{ secrets.MBH_SHEET_ID }}
+      GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+      STORY_FOUND: ${{ needs.generate.outputs.story_found || 'false' }}
+      GENERATE_JOB_RESULT: ${{ needs.generate.result }}
+      MEDIA_JOB_RESULT: ${{ needs.media.result }}
+      CLOUDINARY_JOB_RESULT: ${{ needs.cloudinary.result }}
+      PUBLISH_JOB_RESULT: ${{ needs.publish.result }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: instagram-daily-publisher/mahabharata-requirements.txt
+
+      - name: Install finalization dependencies
+        run: python -m pip install -r instagram-daily-publisher/mahabharata-requirements.txt
+
+      - name: Download confirmed publish results
+        if: ${{ needs.publish.result == 'success' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: mahabharata-published
+          path: pipeline-data/
+
+      - name: Mark row POSTED after confirming all required permalinks
+        if: ${{ needs.publish.result == 'success' }}
+        run: python instagram-daily-publisher/scripts/mahabharata_pipeline.py --stage finalize
+
+      - name: Record the first failed or interrupted stage
+        if: ${{ needs.publish.result != 'success' }}
+        run: python instagram-daily-publisher/scripts/mahabharata_pipeline.py --stage reconcile
+
+      - name: Upload final report and manifest
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mahabharata-final-report
+          path: |
+            pipeline-data/manifest.json
+            pipeline-data/reports/
+          if-no-files-found: warn
+          retention-days: 1
+          overwrite: true
+
+      - name: Add finalization result to Actions summary
+        if: always()
+        env:
+          JOB_RESULT: ${{ job.status }}
+        shell: bash
+        run: |
+          {
+            echo "### Finalization job result"
+            echo "- GitHub job status: \`$JOB_RESULT\`"
+            if [ -f pipeline-data/reports/finalize.json ]; then
+              echo "- Stage report:"
+              jq -r '"  - Status: \(.status)\n  - Outputs: \(.outputs)"' pipeline-data/reports/finalize.json
+            elif [ -f pipeline-data/reports/reconcile.json ]; then
+              echo "- Reconciliation report:"
+              jq -r '"  - Status: \(.status)\n  - Outputs: \(.outputs)"' pipeline-data/reports/reconcile.json
+            else
+              echo "- No final report was created; inspect the finalization job logs."
+            fi
+            echo "- Full stage reports and the final manifest are in the \`mahabharata-final-report\` artifact when available."
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,4 +1,6 @@
 import asyncio
+import hashlib
+import json
 import os
 import sys
 import tempfile
@@ -19,14 +21,53 @@ class FakeSheet:
     def get_all_values(self):
         return self.rows
 
+    def row_values(self, row_number):
+        return self.rows[row_number - 1]
+
     def update(self, cell_range, values):
         self.range_updates.append((cell_range, values))
+        if ":" in cell_range:
+            start, end = cell_range.split(":")
+            row_number = int("".join(character for character in start if character.isdigit()))
+            start_column = "".join(character for character in start if character.isalpha())
+            end_column = "".join(character for character in end if character.isalpha())
+            first = pipeline._column_index(start_column)
+            last = pipeline._column_index(end_column)
+            for offset, value in enumerate(values[0]):
+                self._set_cell(row_number, first + offset, value)
 
     def batch_update(self, updates, value_input_option=None):
         self.range_updates.append((updates, value_input_option))
+        for update in updates:
+            column = "".join(
+                character
+                for character in update["range"]
+                if character.isalpha()
+            )
+            row_number = int(
+                "".join(
+                    character
+                    for character in update["range"]
+                    if character.isdigit()
+                )
+            )
+            self._set_cell(
+                row_number,
+                pipeline._column_index(column),
+                update["values"][0][0],
+            )
 
     def update_cell(self, row, column, value):
         self.cell_updates.append((row, column, value))
+        self._set_cell(row, column - 1, value)
+
+    def _set_cell(self, row_number, column_index, value):
+        while len(self.rows) < row_number:
+            self.rows.append([])
+        row = self.rows[row_number - 1]
+        while len(row) <= column_index:
+            row.append("")
+        row[column_index] = str(value)
 
 
 def sample_story(story_format="REEL"):
@@ -48,6 +89,61 @@ def sample_plan():
         "slide_prompts": [f"Panel {index}" for index in range(9)],
         "instagram_caption": "A lesson in dharma. #Mahabharata",
     }
+
+
+def sheet_headers():
+    return [
+        "Story ID",
+        "Title",
+        "Authentic Source & Reference",
+        "Story Summary / Key Beats",
+        "Format",
+        "Status",
+        "Taken At",
+        "Created At",
+        "Posted At",
+        "Drive Folder URL",
+        "Voice Engine Used",
+        "Instagram Post URL",
+        "generation_status",
+        "media_status",
+        "cloudinary_status",
+        "instagram_status",
+        "finalize_status",
+        "workflow_run_url",
+        "last_error",
+    ]
+
+
+def _story_for_stage(story_format):
+    story = sample_story(story_format)
+    story["created_at"] = "2026-12-16 13:00:00 IST"
+    return story
+
+
+def _sheet_row_for_run(story, run_url):
+    row = [
+        story["story_id"],
+        story["title"],
+        story["source_ref"],
+        story["beats"],
+        story["format"],
+        "CREATED",
+        story["taken_at"],
+        story["created_at"],
+        "",
+        "https://drive.example/story",
+        "",
+        "",
+        "SUCCEEDED",
+        "",
+        "",
+        "",
+        "",
+        run_url,
+        "",
+    ]
+    return row
 
 
 class MahabharataPipelineTests(unittest.TestCase):
@@ -76,12 +172,394 @@ class MahabharataPipelineTests(unittest.TestCase):
                 ["story-1", "Already taken", "source", "beats", "REEL", "TAKEN"],
             ]
         )
-        with (
-            patch.object(pipeline, "get_google_clients", return_value=(sheet, Mock())),
-            patch.object(pipeline, "generate_story_plan") as generate,
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with (
+                patch.dict(os.environ, {"PIPELINE_DATA_DIR": temp_dir}),
+                patch.object(pipeline, "get_google_clients", return_value=(sheet, Mock())),
+                patch.object(pipeline, "generate_story_plan") as generate,
+            ):
+                self.assertEqual(pipeline.main("generate"), 0)
+                manifest = json.loads((Path(temp_dir) / "manifest.json").read_text())
+            generate.assert_not_called()
+        self.assertFalse(manifest["story_found"])
+
+    def test_trace_columns_are_validated_before_claiming_a_row(self):
+        sheet = FakeSheet(
+            [
+                ["Story ID", "Title", "Source", "Beats", "Format", "Status"],
+                ["story-1", "Story", "source", "beats", "REEL", "PENDING"],
+            ]
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "generation_status"):
+            pipeline.claim_next_pending_row(sheet, require_trace_headers=True)
+
+        self.assertEqual(sheet.range_updates, [])
+
+    def test_generate_stage_records_claim_drive_and_artifact_trace(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            row = [
+                "story-1",
+                "Dharma in the Sabha",
+                "Mahabharata, Sabha Parva",
+                "A choice tests dharma.",
+                "CAROUSEL",
+                "PENDING",
+                "",
+                "",
+            ]
+            sheet = FakeSheet([sheet_headers(), row])
+            drive = Mock()
+
+            def create_slides(prompts, output_dir):
+                output_dir = Path(output_dir)
+                output_dir.mkdir(parents=True, exist_ok=True)
+                files = []
+                for index in range(9):
+                    image_path = output_dir / f"slide_{index + 1:02d}.jpg"
+                    image_path.write_bytes(f"slide-{index}".encode())
+                    files.append(str(image_path))
+                return files
+
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "PIPELINE_DATA_DIR": temp_dir,
+                        "GITHUB_REPOSITORY": "SangramGotke/n8n",
+                        "GITHUB_RUN_ID": "789",
+                    },
+                ),
+                patch.object(pipeline, "get_google_clients", return_value=(sheet, drive)),
+                patch.object(pipeline, "generate_story_plan", return_value=sample_plan()),
+                patch.object(pipeline, "generate_comic_slides", side_effect=create_slides),
+                patch.object(
+                    pipeline,
+                    "upload_assets_to_drive",
+                    return_value="https://drive.example/story",
+                ) as upload_assets,
+            ):
+                self.assertEqual(pipeline.run_generate_stage(), 0)
+                self.assertEqual(pipeline.run_generate_stage(), 0)
+                self.assertEqual(sheet.range_updates[0][0], "F2:G2")
+                self.assertEqual(
+                    sum(cell_range == "F2:G2" for cell_range, _ in sheet.range_updates),
+                    1,
+                )
+                self.assertEqual(upload_assets.call_count, 2)
+                writes = [
+                    update
+                    for updates, _ in sheet.range_updates[1:]
+                    for update in updates
+                ]
+                generated_values = {
+                    update["range"]: update["values"][0][0]
+                    for update in writes
+                }
+                self.assertEqual(generated_values["F2"], "CREATED")
+                self.assertEqual(generated_values["M2"], "SUCCEEDED")
+                self.assertEqual(generated_values["J2"], "https://drive.example/story")
+                manifest = pipeline.load_pipeline_manifest()
+                self.assertEqual(len(manifest["artifacts"]["slides"]), 9)
+                self.assertTrue(
+                    all(
+                        len(record["sha256"]) == 64
+                        for record in manifest["artifacts"]["slides"]
+                    )
+                )
+                report = json.loads(
+                    (Path(temp_dir) / "reports" / "generate.json").read_text()
+                )
+                self.assertEqual(report["status"], "SUCCEEDED")
+                self.assertEqual(report["outputs"]["slide_count"], 9)
+
+    def test_artifact_checksum_mismatch_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(
+            os.environ,
+            {"PIPELINE_DATA_DIR": temp_dir},
         ):
-            self.assertEqual(pipeline.main(), 0)
-        generate.assert_not_called()
+            artifact = Path(temp_dir) / "slide.jpg"
+            artifact.write_bytes(b"original")
+            record = pipeline._artifact_record(artifact)
+            artifact.write_bytes(b"tampered")
+
+            with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+                pipeline._resolve_artifact(record)
+
+    def test_media_stage_skips_audio_for_carousel_and_records_checkpoint(self):
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(
+            os.environ,
+            {
+                "PIPELINE_DATA_DIR": temp_dir,
+                "GITHUB_REPOSITORY": "SangramGotke/n8n",
+                "GITHUB_RUN_ID": "789",
+            },
+        ):
+            row = ["story-1", "Title", "Source", "Beats", "CAROUSEL", "CREATED"]
+            row.extend([""] * (len(sheet_headers()) - len(row)))
+            row[17] = "https://github.com/SangramGotke/n8n/actions/runs/789"
+            sheet = FakeSheet([sheet_headers(), row])
+            slides_dir = Path(temp_dir) / "slides"
+            slides_dir.mkdir()
+            slides = []
+            for index in range(9):
+                image_path = slides_dir / f"slide_{index + 1:02d}.jpg"
+                image_path.write_bytes(f"slide-{index}".encode())
+                slides.append(pipeline._artifact_record(image_path))
+            manifest = {
+                "schema_version": pipeline.MANIFEST_VERSION,
+                "story_found": True,
+                "story": _story_for_stage("CAROUSEL"),
+                "story_plan": sample_plan(),
+                "stages": {"generate": "SUCCEEDED"},
+                "artifacts": {"slides": slides},
+                "published_urls": [],
+            }
+            pipeline.save_pipeline_manifest(manifest)
+
+            with (
+                patch.object(pipeline, "get_google_clients", return_value=(sheet, Mock())),
+                patch.object(pipeline, "generate_voiceover") as voiceover,
+            ):
+                self.assertEqual(pipeline.run_existing_stage("media"), 0)
+                updated_manifest = pipeline.load_pipeline_manifest()
+
+            voiceover.assert_not_called()
+            self.assertEqual(sheet.rows[1][10], "N/A (Carousel Only)")
+            self.assertEqual(sheet.rows[1][13], "SKIPPED")
+            self.assertEqual(updated_manifest["stages"]["media"], "SKIPPED")
+            report = json.loads(
+                (Path(temp_dir) / "reports" / "media.json").read_text()
+            )
+            self.assertEqual(report["outputs"]["video_created"], False)
+
+    def test_media_failure_marks_sheet_and_keeps_created_timestamp(self):
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(
+            os.environ,
+            {
+                "PIPELINE_DATA_DIR": temp_dir,
+                "GITHUB_REPOSITORY": "SangramGotke/n8n",
+                "GITHUB_RUN_ID": "789",
+            },
+        ):
+            story = _story_for_stage("REEL")
+            row = _sheet_row_for_run(
+                story,
+                "https://github.com/SangramGotke/n8n/actions/runs/789",
+            )
+            sheet = FakeSheet([sheet_headers(), row])
+            slides_dir = Path(temp_dir) / "slides"
+            slides_dir.mkdir()
+            slides = []
+            for index in range(9):
+                image_path = slides_dir / f"slide_{index + 1:02d}.jpg"
+                image_path.write_bytes(f"slide-{index}".encode())
+                slides.append(pipeline._artifact_record(image_path))
+            manifest = {
+                "schema_version": pipeline.MANIFEST_VERSION,
+                "story_found": True,
+                "story": story,
+                "story_plan": sample_plan(),
+                "stages": {"generate": "SUCCEEDED"},
+                "artifacts": {"slides": slides},
+                "published_urls": [],
+            }
+            pipeline.save_pipeline_manifest(manifest)
+
+            with (
+                patch.object(pipeline, "get_google_clients", return_value=(sheet, Mock())),
+                patch.object(
+                    pipeline,
+                    "generate_voiceover",
+                    side_effect=RuntimeError("simulated TTS error"),
+                ),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "simulated TTS error"):
+                    pipeline.run_existing_stage("media")
+
+            self.assertTrue(sheet.rows[1][5].startswith("FAILED:"))
+            self.assertEqual(sheet.rows[1][7], story["created_at"])
+            self.assertEqual(sheet.rows[1][13], "FAILED")
+            self.assertEqual(sheet.rows[1][18], "simulated TTS error")
+
+    def test_finalize_marks_posted_only_after_required_permalinks_exist(self):
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(
+            os.environ,
+            {
+                "PIPELINE_DATA_DIR": temp_dir,
+                "GITHUB_REPOSITORY": "SangramGotke/n8n",
+                "GITHUB_RUN_ID": "789",
+            },
+        ):
+            story = _story_for_stage("BOTH")
+            run_url = "https://github.com/SangramGotke/n8n/actions/runs/789"
+            sheet = FakeSheet([sheet_headers(), _sheet_row_for_run(story, run_url)])
+            manifest = {
+                "schema_version": pipeline.MANIFEST_VERSION,
+                "story_found": True,
+                "story": story,
+                "voice_engine": "edge-tts",
+                "stages": {"generate": "SUCCEEDED", "publish": "SUCCEEDED"},
+                "artifacts": {},
+                "published_urls": [
+                    "https://instagram.example/reel",
+                    "https://instagram.example/carousel",
+                ],
+            }
+            pipeline.save_pipeline_manifest(manifest)
+            with (
+                patch.object(pipeline, "get_google_clients", return_value=(sheet, Mock())),
+            ):
+                self.assertEqual(pipeline.run_existing_stage("finalize"), 0)
+
+            self.assertEqual(sheet.rows[1][5], "POSTED")
+            self.assertTrue(sheet.rows[1][8])
+            self.assertEqual(sheet.rows[1][10], "edge-tts")
+            self.assertEqual(
+                sheet.rows[1][11],
+                "https://instagram.example/reel | https://instagram.example/carousel",
+            )
+            self.assertEqual(sheet.rows[1][16], "SUCCEEDED")
+
+    def test_finalize_failure_does_not_mark_story_posted_without_permalink(self):
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(
+            os.environ,
+            {
+                "PIPELINE_DATA_DIR": temp_dir,
+                "GITHUB_REPOSITORY": "SangramGotke/n8n",
+                "GITHUB_RUN_ID": "789",
+            },
+        ):
+            story = _story_for_stage("REEL")
+            run_url = "https://github.com/SangramGotke/n8n/actions/runs/789"
+            sheet = FakeSheet([sheet_headers(), _sheet_row_for_run(story, run_url)])
+            manifest = {
+                "schema_version": pipeline.MANIFEST_VERSION,
+                "story_found": True,
+                "story": story,
+                "stages": {"generate": "SUCCEEDED", "publish": "SUCCEEDED"},
+                "artifacts": {},
+                "published_urls": [],
+            }
+            pipeline.save_pipeline_manifest(manifest)
+            with patch.object(
+                pipeline,
+                "get_google_clients",
+                return_value=(sheet, Mock()),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "permalink"):
+                    pipeline.run_existing_stage("finalize")
+
+            self.assertNotEqual(sheet.rows[1][5], "POSTED")
+            self.assertEqual(sheet.rows[1][16], "FAILED")
+
+    def test_interrupted_publish_rerun_is_blocked_for_duplicate_safety(self):
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(
+            os.environ,
+            {
+                "PIPELINE_DATA_DIR": temp_dir,
+                "GITHUB_REPOSITORY": "SangramGotke/n8n",
+                "GITHUB_RUN_ID": "789",
+            },
+        ):
+            story = _story_for_stage("REEL")
+            run_url = "https://github.com/SangramGotke/n8n/actions/runs/789"
+            row = _sheet_row_for_run(story, run_url)
+            row[15] = "RUNNING"
+            sheet = FakeSheet([sheet_headers(), row])
+            manifest = {
+                "schema_version": pipeline.MANIFEST_VERSION,
+                "story_found": True,
+                "story": story,
+                "story_plan": sample_plan(),
+                "cloudinary": {"video_url": "https://cloud.example/video.mp4"},
+                "stages": {"publish": "RUNNING"},
+                "artifacts": {},
+                "published_urls": [],
+            }
+            pipeline.save_pipeline_manifest(manifest)
+            with (
+                patch.object(pipeline, "get_google_clients", return_value=(sheet, Mock())),
+                patch.object(pipeline, "publish_reel") as publish,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "blocked for safety"):
+                    pipeline.run_existing_stage("publish")
+
+            publish.assert_not_called()
+            self.assertEqual(sheet.rows[1][15], "NEEDS_REVIEW")
+            self.assertTrue(sheet.rows[1][5].startswith("FAILED:"))
+
+    def test_completed_publish_restores_permalinks_from_sheet_for_finalize_retry(self):
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(
+            os.environ,
+            {
+                "PIPELINE_DATA_DIR": temp_dir,
+                "GITHUB_REPOSITORY": "SangramGotke/n8n",
+                "GITHUB_RUN_ID": "789",
+            },
+        ):
+            story = _story_for_stage("BOTH")
+            run_url = "https://github.com/SangramGotke/n8n/actions/runs/789"
+            row = _sheet_row_for_run(story, run_url)
+            row[11] = "https://instagram.example/reel | https://instagram.example/carousel"
+            row[15] = "SUCCEEDED"
+            sheet = FakeSheet([sheet_headers(), row])
+            manifest = {
+                "schema_version": pipeline.MANIFEST_VERSION,
+                "story_found": True,
+                "story": story,
+                "stages": {"publish": "SUCCEEDED"},
+                "artifacts": {},
+                "published_urls": [],
+            }
+            pipeline.save_pipeline_manifest(manifest)
+            with patch.object(
+                pipeline,
+                "get_google_clients",
+                return_value=(sheet, Mock()),
+            ):
+                self.assertEqual(pipeline.run_existing_stage("publish"), 0)
+
+            self.assertEqual(
+                pipeline.load_pipeline_manifest()["published_urls"],
+                [
+                    "https://instagram.example/reel",
+                    "https://instagram.example/carousel",
+                ],
+            )
+
+    def test_reconcile_marks_first_failed_job_in_sheet(self):
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(
+            os.environ,
+            {
+                "PIPELINE_DATA_DIR": temp_dir,
+                "GITHUB_REPOSITORY": "SangramGotke/n8n",
+                "GITHUB_RUN_ID": "789",
+            },
+        ):
+            story = _story_for_stage("REEL")
+            run_url = "https://github.com/SangramGotke/n8n/actions/runs/789"
+            sheet = FakeSheet([sheet_headers(), _sheet_row_for_run(story, run_url)])
+            with patch.object(
+                pipeline,
+                "get_google_clients",
+                return_value=(sheet, Mock()),
+            ):
+                self.assertEqual(
+                    pipeline.run_reconcile_stage(
+                        {
+                            "generate": "success",
+                            "media": "failure",
+                            "cloudinary": "skipped",
+                            "publish": "skipped",
+                        },
+                        story_found=True,
+                    ),
+                    0,
+                )
+
+            self.assertEqual(sheet.rows[1][13], "FAILED")
+            self.assertIn("media job ended", sheet.rows[1][18])
 
     def test_story_plan_requires_exactly_nine_nonempty_prompts(self):
         plan = sample_plan()
