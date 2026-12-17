@@ -1,0 +1,40 @@
+pipeline:
+  id: pipeline_SangramGotke_n8n_build_bad0
+  name: pipeline_SangramGotke_n8n_build_bad0
+  stages:
+    - name: Build and Test
+      id: build_and_test
+      runtime: cloud
+      platform:
+        os: linux
+        arch: amd64
+      clone:
+        enabled: true
+      cache:
+        enabled: true
+      steps:
+        - name: Install Dependencies
+          id: install_dependencies
+          run:
+            shell: bash
+            script: |-
+              cd instagram-daily-publisher
+              python3 --version
+              python3 -m pip install --upgrade pip
+              python3 -m pip install -r requirements.txt
+        - name: Test
+          id: test
+          run:
+            shell: bash
+            script: |-
+              cd instagram-daily-publisher
+              export CI=true
+              mkdir -p .harness/reports
+              python3 -m pip install unittest-xml-reporting
+              python3 -m xmlrunner discover -s tests -o .harness/reports
+            report:
+              type: junit
+              paths:
+                - instagram-daily-publisher/.harness/reports/*.xml
+  tags:
+    onboarding: "true"
